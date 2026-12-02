@@ -1,0 +1,9 @@
+node_modules/
+dist/
+cdk.out/
+.env
+.env.*
+.aws/
+*.pem
+*.log
+coverage/
