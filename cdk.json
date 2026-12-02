@@ -1,0 +1,30 @@
+{
+  "app": "npx tsx infra/bin/leandeploy.ts",
+  "watch": {
+    "include": [
+      "infra/**",
+      "packages/**",
+      "engine/**"
+    ],
+    "exclude": [
+      "README.md",
+      "cdk*.json",
+      "**/*.d.ts",
+      "**/*.js",
+      "tsconfig.json",
+      "package*.json",
+      "vitest.config.*",
+      "node_modules",
+      "dist",
+      "cdk.out",
+      "tests",
+      "benchmarks",
+      "docs"
+    ]
+  },
+  "context": {
+    "leandeploy:region": "ap-south-1",
+    "leandeploy:profile": "leandeploy",
+    "leandeploy:env": "dev"
+  }
+}

@@ -1,10 +1,17 @@
 {
   "name": "leandeploy",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "LeanDeploy — AWS CDK-driven cost-aware intelligent CI/CD framework",
+  "main": "dist/infra/bin/leandeploy.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --passWithNoTests",
+    "test:watch": "vitest",
+    "cdk": "cdk",
+    "cdk:ls": "cdk ls",
+    "cdk:synth": "cdk synth",
+    "cdk:diff": "cdk diff --profile leandeploy --region ap-south-1"
   },
   "keywords": [],
   "author": "",
@@ -12,8 +19,13 @@
   "type": "commonjs",
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "aws-cdk": "^2.1149.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.278.0",
+    "constructs": "^10.8.1"
   }
 }
