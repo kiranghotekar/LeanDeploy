@@ -3,6 +3,7 @@
   "watch": {
     "include": [
       "infra/**",
+      "services/**",
       "packages/**",
       "engine/**"
     ],
