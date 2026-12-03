@@ -1,6 +1,10 @@
 #!/usr/bin/env node
+import * as fs from 'node:fs';
 import * as cdk from 'aws-cdk-lib/core';
-import { LeanDeployStack } from '../lib/leandeploy-stack';
+import {
+  LeanDeployStack,
+  type PinnedReleaseArtifact,
+} from '../lib/leandeploy-stack';
 import {
   DEFAULT_ARTIFACTS_BUCKET_NAME,
   LeanDeployPipelineStack,
@@ -11,6 +15,22 @@ const DEFAULT_REGION = 'ap-south-1';
 function getContextString(app: cdk.App, key: string): string | undefined {
   const value: unknown = app.node.tryGetContext(key);
   return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function getPinnedArtifacts(
+  app: cdk.App,
+): Readonly<Record<string, PinnedReleaseArtifact>> | undefined {
+  const inlineJson = getContextString(app, 'leandeploy:pinnedArtifacts');
+  if (inlineJson) {
+    return JSON.parse(inlineJson) as Readonly<Record<string, PinnedReleaseArtifact>>;
+  }
+  const filePath = getContextString(app, 'leandeploy:pinnedArtifactsFile');
+  if (filePath && fs.existsSync(filePath)) {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as Readonly<
+      Record<string, PinnedReleaseArtifact>
+    >;
+  }
+  return undefined;
 }
 
 const app = new cdk.App();
@@ -30,10 +50,13 @@ const artifactsBucketName =
   getContextString(app, 'leandeploy:artifactsBucketName') ??
   DEFAULT_ARTIFACTS_BUCKET_NAME;
 
+const pinnedArtifacts = getPinnedArtifacts(app);
+
 new LeanDeployStack(app, 'LeanDeployStack', {
   description:
     'LeanDeploy foundation stack for cost-aware intelligent CI/CD (Phase 01)',
   environmentName,
+  ...(pinnedArtifacts ? { pinnedArtifacts } : {}),
   env: {
     ...(targetAccount ? { account: targetAccount } : {}),
     region: targetRegion,

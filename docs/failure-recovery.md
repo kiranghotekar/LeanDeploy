@@ -51,7 +51,7 @@ sequenceDiagram
 2. **Stale-Plan Rejection:** Before touching any Lambda function, `ReleaseManager` checks `plan.baseCommit === currentState.lastSuccessfulCommit`. Stale plans throw `StaleDeploymentPlanError`.
 3. **Pre-Promotion Smoke Isolation:** Candidate code is uploaded to `$LATEST`, published as an immutable numbered version, and smoke-tested via qualified invocation (`<function>:<candidateVersion>`) **before** any `live` alias moves. Failures here result in `ABORTED_PRE_PROMOTION` with zero user-facing impact.
 4. **Sequential Alias Checkpointing & Compensating Rollback:** Every `live` alias transition records `previousLiveVersion` and `promoted: true` in `state/deployments/<env>/recovery-journal/<releaseId>.json`. Any failure during partial promotion or post-promotion verification reverses all promoted aliases back to `previousLiveVersion`.
-5. **Interrupted Release Recovery:** If the release runner process crashes mid-promotion, `recoverInterruptedRelease(env, releaseId)` reads the persisted journal and restores all `promoted: true` services to `previousLiveVersion`.
+5. **Interrupted Release Recovery:** If the release runner process crashes mid-promotion, `recoverInterruptedRelease(env, releaseId)` (or CLI `npx tsx engine/cli.ts release-recover --release-id <id> --env dev --profile leandeploy --region ap-south-1`) reads the persisted journal and restores all `promoted: true` services to `previousLiveVersion`.
 6. **Baseline Protection:** `lastSuccessfulCommit` in `current-state.json` is updated **only** in the final `COMMITTED` phase. Failed or rolled-back releases never advance the deployment baseline.
 
 ## Measured Recovery Benchmark

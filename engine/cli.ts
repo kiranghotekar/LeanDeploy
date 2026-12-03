@@ -5,6 +5,7 @@ import { createDeploymentPlan } from './dependency/planner';
 import { compareBuilds, runBuildPipeline } from './pipeline/builder';
 import { packageRepositorySourceZip } from './pipeline/packager';
 import { AwsLambdaAdapter, AwsS3StateStoreAdapter } from './release/aws-clients';
+import { InMemoryLambdaAdapter, InMemoryStateStoreAdapter } from './release/in-memory-adapters';
 import { ReleaseManager } from './release/release-manager';
 import { generateAndServeShowcase } from './showcase/report';
 import type { BuildManifest } from './types';
@@ -200,6 +201,105 @@ async function main(): Promise<void> {
       break;
     }
 
+    case 'release-recover': {
+      const profile = getStringFlag(flags, 'profile') ?? 'leandeploy';
+      const region = getStringFlag(flags, 'region') ?? 'ap-south-1';
+      const bucket =
+        getStringFlag(flags, 'bucket') ??
+        'leandeploystack-artifactsbucket2aac5544-uzrwsszcsqbb';
+      const releaseId = getStringFlag(flags, 'release-id');
+      if (!releaseId) {
+        throw new Error('Missing --release-id <id> for release-recover.');
+      }
+      const lambda = new AwsLambdaAdapter({ profile, region });
+      const store = new AwsS3StateStoreAdapter(bucket, { profile, region });
+      const manager = new ReleaseManager(lambda, store);
+      const recovered = await manager.recoverInterruptedRelease(
+        getStringFlag(flags, 'env') ?? 'dev',
+        releaseId,
+      );
+      console.log(JSON.stringify(recovered, null, 2));
+      break;
+    }
+
+    case 'release-simulate': {
+      const lambda = new InMemoryLambdaAdapter();
+      const store = new InMemoryStateStoreAdapter();
+      const manager = new ReleaseManager(lambda, store);
+
+      const baselineState = await manager.initializeBaselineRelease({
+        environment: 'sim',
+        baselineCommit: 'sim-baseline-v1',
+      });
+
+      const sharedManifest = await runBuildPipeline({
+        repoRoot,
+        mode: 'intelligent',
+        outputDir: path.join(repoRoot, 'build-artifacts', 'sim-release'),
+        reuseCache: false,
+        runChecks: false,
+        changedFilesOverride: ['packages/shared/text.ts'],
+        targetCommit: 'sim-shared-v2',
+      });
+
+      const successResult = await manager.executeRelease({
+        environment: 'sim',
+        manifest: sharedManifest,
+        repoRoot,
+        expectedBaseCommit: 'sim-baseline-v1',
+      });
+
+      lambda.failLiveVerifyFor.add('leandeploy-utility-service:3');
+      const failureResult = await manager.executeRelease({
+        environment: 'sim',
+        manifest: { ...sharedManifest, gitCommit: 'sim-bad-v3' },
+        repoRoot,
+        expectedBaseCommit: 'sim-shared-v2',
+      });
+
+      console.log(
+        JSON.stringify(
+          {
+            simulationMode: 'in-memory-adapters (no live AWS mutation)',
+            baselineVersions: {
+              'image-service': baselineState.services['image-service']?.liveVersion,
+              'text-service': baselineState.services['text-service']?.liveVersion,
+              'utility-service': baselineState.services['utility-service']?.liveVersion,
+            },
+            successfulRelease: {
+              releaseId: successResult.releaseId,
+              status: successResult.status,
+              durationMs: successResult.durationMs,
+              promotedServices: successResult.promotedServices,
+              liveVersions: {
+                'image-service': successResult.state.services['image-service']?.liveVersion,
+                'text-service': successResult.state.services['text-service']?.liveVersion,
+                'utility-service': successResult.state.services['utility-service']?.liveVersion,
+              },
+              lastSuccessfulCommit: successResult.state.lastSuccessfulCommit,
+            },
+            failedReleaseAndRollback: {
+              releaseId: failureResult.releaseId,
+              status: failureResult.status,
+              durationMs: failureResult.durationMs,
+              failureReason: failureResult.failureReason,
+              promotedBeforeFailure: failureResult.promotedServices,
+              rolledBackServices: failureResult.rolledBackServices,
+              restoredVersions: {
+                'image-service': (await lambda.getAlias('leandeploy-image-service', 'live'))?.functionVersion,
+                'text-service': (await lambda.getAlias('leandeploy-text-service', 'live'))?.functionVersion,
+                'utility-service': (await lambda.getAlias('leandeploy-utility-service', 'live'))?.functionVersion,
+              },
+              lastSuccessfulCommitPreserved: failureResult.state.lastSuccessfulCommit,
+            },
+          },
+          null,
+          2,
+        ),
+      );
+      break;
+    }
+
     default:
       console.log(
         [
@@ -210,9 +310,11 @@ async function main(): Promise<void> {
           '  package-source [--out path]',
           '  benchmark [--out path]',
           '  showcase [--files a,b] [--serve]',
+          '  release-simulate',
           '  release-discover [--profile leandeploy] [--region ap-south-1]',
           '  release-init-baseline --commit <sha> [--profile leandeploy]',
           '  release-apply [--manifest path] [--profile leandeploy]',
+          '  release-recover --release-id <id> [--env dev] [--profile leandeploy]',
         ].join('\n'),
       );
       break;

@@ -185,7 +185,7 @@ describe('LeanDeployPipelineStack', () => {
       TimeoutInMinutes: 10,
       Environment: {
         ComputeType: 'BUILD_GENERAL1_SMALL',
-        Image: 'aws/codebuild/standard:7.0',
+        Image: 'aws/codebuild/standard:8.0',
         PrivilegedMode: false,
         Type: 'LINUX_CONTAINER',
       },

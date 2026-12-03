@@ -65,6 +65,7 @@ describe('benchmarks and showcase', () => {
     expect(cliReport).toContain('Dependency Graph');
     expect(cliReport).toContain('Affected Services (2): text-service, utility-service');
     expect(cliReport).toContain('Skipped Services (1): image-service');
+    expect(cliReport).toContain('Intelligent Built : 2/3 services');
     expect(cliReport).toContain('Savings Summary');
 
     const html = renderHtmlShowcaseDashboard(data);

@@ -80,6 +80,32 @@ describe('engine/dependency', () => {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
       }
     });
+
+    it('rejects dynamic non-literal imports and unlisted bare imports', () => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'leandeploy-dyn-'));
+      try {
+        fs.mkdirSync(path.join(tmpRoot, 'services', 'image-service'), { recursive: true });
+        fs.writeFileSync(
+          path.join(tmpRoot, 'package.json'),
+          JSON.stringify({ name: 'test', dependencies: {} }),
+        );
+        fs.writeFileSync(
+          path.join(tmpRoot, 'services', 'image-service', 'handler.ts'),
+          'const target = "mod"; export const handler = async () => import(target);',
+        );
+
+        const graph = new DependencyGraph();
+        expect(() => graph.verifyWorkspaceImports(tmpRoot)).toThrow(/Dynamic or non-literal/);
+
+        fs.writeFileSync(
+          path.join(tmpRoot, 'services', 'image-service', 'handler.ts'),
+          "import { x } from 'packages/shared/text'; export const handler = async () => x;",
+        );
+        expect(() => graph.verifyWorkspaceImports(tmpRoot)).toThrow(/not a Node\.js built-in/);
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    });
   });
 
   describe('createDeploymentPlan change impact matrix', () => {

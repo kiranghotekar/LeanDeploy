@@ -14,6 +14,7 @@
     "pipeline:compare": "tsx engine/cli.ts compare",
     "pipeline:package-source": "tsx engine/cli.ts package-source",
     "benchmark": "tsx engine/cli.ts benchmark",
+    "release:simulate": "tsx engine/cli.ts release-simulate",
     "showcase": "tsx engine/cli.ts showcase",
     "showcase:serve": "tsx engine/cli.ts showcase --serve",
     "cdk": "cdk",

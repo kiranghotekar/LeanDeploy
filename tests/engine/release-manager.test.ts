@@ -234,4 +234,36 @@ describe('engine/release ReleaseManager', () => {
       }),
     ).rejects.toThrow(DeploymentLockError);
   });
+
+  it('enforces lock and stale-plan rejection even on NO_OP (0-service) releases', async () => {
+    const lambda = new InMemoryLambdaAdapter();
+    const store = new InMemoryStateStoreAdapter();
+    const manager = new ReleaseManager(lambda, store);
+
+    await manager.initializeBaselineRelease({
+      environment: 'dev',
+      baselineCommit: 'commit-newer-v2',
+    });
+
+    const noOpManifest: BuildManifest = {
+      ...sharedManifest,
+      gitCommit: 'commit-docs-v3',
+      services: sharedManifest.services.map((s) => ({ ...s, status: 'skipped' })),
+      actualMeasurements: {
+        ...sharedManifest.actualMeasurements,
+        servicesBuiltCount: 0,
+        servicesReusedCount: 0,
+        servicesSkippedCount: 3,
+      },
+    };
+
+    await expect(
+      manager.executeRelease({
+        environment: 'dev',
+        manifest: noOpManifest,
+        repoRoot,
+        expectedBaseCommit: 'commit-older-v1',
+      }),
+    ).rejects.toThrow(StaleDeploymentPlanError);
+  });
 });

@@ -42,28 +42,38 @@ export async function collectShowcaseData(options: {
     graph,
   });
 
+  const cachedBaseline = readJsonIfExists<BuildManifest>(
+    path.join(options.repoRoot, 'build-artifacts', 'baseline', 'manifest.json'),
+  );
   const baselineManifest =
-    readJsonIfExists<BuildManifest>(
-      path.join(options.repoRoot, 'build-artifacts', 'baseline', 'manifest.json'),
-    ) ??
-    (await runBuildPipeline({
-      repoRoot: options.repoRoot,
-      mode: 'baseline',
-      runChecks: false,
-      reuseCache: false,
-    }));
+    cachedBaseline && cachedBaseline.gitCommit === currentCommit
+      ? cachedBaseline
+      : await runBuildPipeline({
+          repoRoot: options.repoRoot,
+          mode: 'baseline',
+          runChecks: false,
+          reuseCache: false,
+          targetCommit: currentCommit,
+        });
 
+  const cachedIntelligent = readJsonIfExists<BuildManifest>(
+    path.join(options.repoRoot, 'build-artifacts', 'intelligent', 'manifest.json'),
+  );
+  const expectedFilesKey = JSON.stringify(plan.changedFiles);
+  const cachedFilesKey = JSON.stringify(cachedIntelligent?.plan?.changedFiles ?? []);
   const intelligentManifest =
-    readJsonIfExists<BuildManifest>(
-      path.join(options.repoRoot, 'build-artifacts', 'intelligent', 'manifest.json'),
-    ) ??
-    (await runBuildPipeline({
-      repoRoot: options.repoRoot,
-      mode: 'intelligent',
-      runChecks: false,
-      reuseCache: false,
-      changedFilesOverride: changedFiles,
-    }));
+    cachedIntelligent &&
+    cachedIntelligent.gitCommit === currentCommit &&
+    cachedFilesKey === expectedFilesKey
+      ? cachedIntelligent
+      : await runBuildPipeline({
+          repoRoot: options.repoRoot,
+          mode: 'intelligent',
+          runChecks: false,
+          reuseCache: false,
+          targetCommit: currentCommit,
+          changedFilesOverride: changedFiles,
+        });
 
   const comparison = compareBuilds(baselineManifest, intelligentManifest);
 

@@ -30,9 +30,12 @@ export function sha256Buffer(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
 }
 
+export const BUNDLER_CONFIG_SIGNATURE = 'esbuild:platform=node:target=node24:format=cjs:minify=true';
+
 /**
  * Computes a deterministic SHA-256 fingerprint across a service's own files,
- * its transitive dependency files (e.g., packages/shared/text.ts), and global build inputs.
+ * its transitive dependency files (e.g., packages/shared/text.ts), package manifests,
+ * TypeScript config, and bundler target/format configuration.
  */
 export function computeServiceSourceFingerprint(
   repoRoot: string,
@@ -40,7 +43,7 @@ export function computeServiceSourceFingerprint(
   graph: DependencyGraph = new DependencyGraph(),
 ): string {
   const transitiveIds = [service, ...graph.getTransitiveDependencies(service)];
-  const filesToHash = new Set<string>(['package-lock.json', 'tsconfig.json']);
+  const filesToHash = new Set<string>(['package.json', 'package-lock.json', 'tsconfig.json']);
 
   for (const nodeId of transitiveIds) {
     const node = graph.getNode(nodeId);
@@ -60,6 +63,8 @@ export function computeServiceSourceFingerprint(
   }
 
   const hash = createHash('sha256');
+  hash.update(BUNDLER_CONFIG_SIGNATURE);
+  hash.update('\0');
   for (const relPath of Array.from(filesToHash).sort()) {
     const absPath = path.join(repoRoot, relPath);
     if (!fs.existsSync(absPath)) {

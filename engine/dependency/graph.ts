@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { builtinModules } from 'node:module';
 import * as path from 'node:path';
 import type { ServiceName, WorkspaceNode } from '../types';
 import { SERVICE_NAMES } from '../types';
@@ -211,11 +212,14 @@ export class DependencyGraph {
 
   /**
    * Scans TypeScript source files inside declared `services/` and `packages/` nodes and
-   * verifies that every local relative/workspace import is explicitly accounted for in the graph.
-   * Throws `UnknownDependencyError` if an undeclared internal dependency is detected.
+   * verifies that every local relative, bare, or dynamic import is explicitly accounted for.
+   * Throws `UnknownDependencyError` if an undeclared, unlisted, or dynamic dependency is detected.
    */
   public verifyWorkspaceImports(repoRoot: string): void {
     const filesToScan = collectWorkspaceTsFiles(repoRoot, ['services', 'packages']);
+    const declaredPackages = loadDeclaredNpmPackages(repoRoot);
+    const builtins = new Set(builtinModules.map((m) => m.replace(/^node:/, '')));
+
     for (const relFile of filesToScan) {
       const ownerNode = this.matchFileToNode(relFile);
       if (!ownerNode) {
@@ -228,12 +232,41 @@ export class DependencyGraph {
 
       const absFile = path.join(repoRoot, relFile);
       const sourceText = fs.readFileSync(absFile, 'utf8');
-      const importSpecifiers = extractStaticImportSpecifiers(absFile, sourceText);
+      const analysis = analyzeImports(absFile, sourceText);
+
+      if (analysis.dynamicCalls.length > 0) {
+        throw new UnknownDependencyError(
+          relFile,
+          analysis.dynamicCalls[0]!,
+          'Dynamic or non-literal import/require expressions cannot be statically verified.',
+        );
+      }
+
       const allowedDeps = new Set([ownerNode.id, ...this.getTransitiveDependencies(ownerNode.id)]);
 
-      for (const specifier of importSpecifiers) {
-        if (specifier.startsWith('node:') || !specifier.startsWith('.')) {
+      for (const specifier of analysis.staticSpecifiers) {
+        if (specifier.startsWith('node:')) {
+          const modName = specifier.slice('node:'.length);
+          if (!builtins.has(modName) && !builtins.has(modName.split('/')[0] ?? '')) {
+            throw new UnknownDependencyError(
+              relFile,
+              specifier,
+              `Unknown Node.js built-in module "${specifier}".`,
+            );
+          }
           continue;
+        }
+
+        if (!specifier.startsWith('.')) {
+          const packageRoot = extractNpmPackageRoot(specifier);
+          if (builtins.has(specifier) || builtins.has(packageRoot) || declaredPackages.has(packageRoot)) {
+            continue;
+          }
+          throw new UnknownDependencyError(
+            relFile,
+            specifier,
+            `Bare/non-relative import "${specifier}" is not a Node.js built-in or declared package.json dependency.`,
+          );
         }
 
         const resolvedRel = resolveRelativeTsImport(repoRoot, absFile, specifier);
@@ -358,31 +391,83 @@ function stripCommentsPreservingStrings(sourceText: string): string {
   return output;
 }
 
-/**
- * Extracts static ESM `import`/`export ... from`, dynamic `import(...)`, and CommonJS `require(...)`
- * module specifiers from TypeScript source text while ignoring comments.
- */
-export function extractStaticImportSpecifiers(_fileName: string, sourceText: string): string[] {
-  const sanitized = stripCommentsPreservingStrings(sourceText);
-  const specifiers: string[] = [];
+export interface ImportAnalysisResult {
+  readonly staticSpecifiers: readonly string[];
+  readonly dynamicCalls: readonly string[];
+}
 
-  const patterns = [
+function loadDeclaredNpmPackages(repoRoot: string): Set<string> {
+  const pkgPath = path.join(repoRoot, 'package.json');
+  if (!fs.existsSync(pkgPath)) {
+    return new Set();
+  }
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+  };
+  return new Set([
+    ...Object.keys(pkg.dependencies ?? {}),
+    ...Object.keys(pkg.devDependencies ?? {}),
+  ]);
+}
+
+function extractNpmPackageRoot(specifier: string): string {
+  if (specifier.startsWith('@')) {
+    const [scope, name] = specifier.split('/');
+    return scope && name ? `${scope}/${name}` : specifier;
+  }
+  return specifier.split('/')[0] ?? specifier;
+}
+
+/**
+ * Extracts static ESM `import`/`export ... from`, side-effect imports, and CommonJS `require(...)`
+ * specifiers while explicitly capturing dynamic/non-literal `import(...)` or `require(...)` calls.
+ */
+export function analyzeImports(_fileName: string, sourceText: string): ImportAnalysisResult {
+  const sanitized = stripCommentsPreservingStrings(sourceText);
+  const staticSpecifiers: string[] = [];
+  const dynamicCalls: string[] = [];
+
+  const staticPatterns = [
     /(?:^|[\s;])(?:import|export)\s+(?:type\s+)?(?:\{[^}]*\}|\*\s*(?:as\s+[\w$]+)?|[\w$]+(?:\s*,\s*(?:\{[^}]*\}|\*\s+as\s+[\w$]+))?)\s+from\s+['"]([^'"]+)['"]/g,
     /(?:^|[\s;])import\s+['"]([^'"]+)['"]/g,
-    /(?:^|[^\w$.])require\(\s*['"]([^'"]+)['"]\s*\)/g,
-    /(?:^|[^\w$.])import\(\s*['"]([^'"]+)['"]\s*\)/g,
+    /(?:^|[\s;])import\s+[\w$]+\s*=\s*require\(\s*['"]([^'"]+)['"]\s*\)/g,
   ];
 
-  for (const regex of patterns) {
+  for (const regex of staticPatterns) {
     let match: RegExpExecArray | null;
     while ((match = regex.exec(sanitized)) !== null) {
       if (match[1]) {
-        specifiers.push(match[1]);
+        staticSpecifiers.push(match[1]);
       }
     }
   }
 
-  return Array.from(new Set(specifiers));
+  // Inspect EVERY call-form `require(...)` or `import(...)` so non-literal arguments are never ignored.
+  const callRegex = /(?:^|[^\w$.])(require|import)\s*\(([^)]*)\)/g;
+  let callMatch: RegExpExecArray | null;
+  while ((callMatch = callRegex.exec(sanitized)) !== null) {
+    const kind = callMatch[1]!;
+    const arg = (callMatch[2] ?? '').trim();
+    const literalMatch = /^['"]([^'"]+)['"]$/.exec(arg);
+    if (literalMatch && literalMatch[1]) {
+      staticSpecifiers.push(literalMatch[1]);
+    } else {
+      dynamicCalls.push(`${kind}(${arg})`);
+    }
+  }
+
+  return {
+    staticSpecifiers: Array.from(new Set(staticSpecifiers)),
+    dynamicCalls: Array.from(new Set(dynamicCalls)),
+  };
+}
+
+/**
+ * Convenience wrapper returning statically resolved module specifiers.
+ */
+export function extractStaticImportSpecifiers(fileName: string, sourceText: string): string[] {
+  return [...analyzeImports(fileName, sourceText).staticSpecifiers];
 }
 
 function resolveRelativeTsImport(

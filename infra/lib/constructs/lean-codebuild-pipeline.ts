@@ -98,7 +98,7 @@ export class LeanCodeBuildPipeline extends Construct {
         encryption: true,
       }),
       environment: {
-        buildImage: codebuild.LinuxBuildImage.STANDARD_7_0,
+        buildImage: codebuild.LinuxBuildImage.STANDARD_8_0,
         computeType: codebuild.ComputeType.SMALL,
         privileged: false,
         environmentVariables: {

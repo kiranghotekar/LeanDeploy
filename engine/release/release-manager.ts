@@ -176,25 +176,6 @@ export class ReleaseManager {
       (s) => s.status === 'built' || s.status === 'reused',
     );
 
-    if (builtServices.length === 0) {
-      const currentState = await loadDeploymentState(this.store, environment);
-      const updatedState: DeploymentState = {
-        ...currentState,
-        lastSuccessfulCommit: options.manifest.gitCommit,
-        lastReleaseId: releaseId,
-        updatedAt: new Date().toISOString(),
-      };
-      await saveDeploymentState(this.store, updatedState);
-      return {
-        releaseId,
-        status: 'NO_OP',
-        durationMs: Number((performance.now() - startedAtMs).toFixed(2)),
-        promotedServices: [],
-        rolledBackServices: [],
-        state: updatedState,
-      };
-    }
-
     await acquireDeploymentLock(this.store, environment, releaseId);
 
     try {
@@ -215,6 +196,24 @@ export class ReleaseManager {
         throw new StaleDeploymentPlanError(
           `Stale deployment plan rejected: plan baseline "${planBase}" does not match current deployed baseline "${currentState.lastSuccessfulCommit}".`,
         );
+      }
+
+      if (builtServices.length === 0) {
+        const updatedState: DeploymentState = {
+          ...currentState,
+          lastSuccessfulCommit: options.manifest.gitCommit,
+          lastReleaseId: releaseId,
+          updatedAt: new Date().toISOString(),
+        };
+        await saveDeploymentState(this.store, updatedState);
+        return {
+          releaseId,
+          status: 'NO_OP',
+          durationMs: Number((performance.now() - startedAtMs).toFixed(2)),
+          promotedServices: [],
+          rolledBackServices: [],
+          state: updatedState,
+        };
       }
 
       const entries: JournalServicePlanEntry[] = [];
@@ -495,31 +494,43 @@ export class ReleaseManager {
 
     const rolledBackServices: ServiceName[] = [];
 
-    for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
-      const entry = entries[idx]!;
-      if (!entry.promoted || entry.previousLiveVersion === null) {
-        continue;
+    try {
+      for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
+        const entry = entries[idx]!;
+        if (!entry.promoted || entry.previousLiveVersion === null) {
+          continue;
+        }
+
+        await this.lambda.updateAlias(
+          entry.functionName,
+          journal.aliasName,
+          entry.previousLiveVersion,
+          `Compensating rollback from failed release ${journal.releaseId}`,
+        );
+
+        entries[idx] = {
+          ...entry,
+          rolledBack: true,
+        };
+        rolledBackServices.push(entry.service);
+
+        rollingBackJournal = {
+          ...rollingBackJournal,
+          updatedAt: new Date().toISOString(),
+          entries: [...entries],
+        };
+        await saveRecoveryJournal(this.store, rollingBackJournal);
       }
-
-      await this.lambda.updateAlias(
-        entry.functionName,
-        journal.aliasName,
-        entry.previousLiveVersion,
-        `Compensating rollback from failed release ${journal.releaseId}`,
-      );
-
-      entries[idx] = {
-        ...entry,
-        rolledBack: true,
-      };
-      rolledBackServices.push(entry.service);
-
-      rollingBackJournal = {
+    } catch (rollbackError) {
+      const failedJournal: RecoveryJournal = {
         ...rollingBackJournal,
+        status: 'RECOVERY_FAILED',
+        failureReason: `${failureReason} | Compensating rollback error: ${(rollbackError as Error).message}`,
         updatedAt: new Date().toISOString(),
         entries: [...entries],
       };
-      await saveRecoveryJournal(this.store, rollingBackJournal);
+      await saveRecoveryJournal(this.store, failedJournal);
+      throw rollbackError;
     }
 
     const finalJournal: RecoveryJournal = {

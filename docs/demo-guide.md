@@ -63,9 +63,10 @@ Highlight the measured 5-scenario benchmark totals:
 - **LeanDeploy Intelligent:** `7` service builds (`8` skipped), `224.55 ms`, `17,385` ZIP bytes, `$0.021320` modeled AWS cost (**32.11%** modeled savings vs conventional, **53.5%** ZIP reduction).
 
 ### Segment 4 (4:00 – 5:30) — Automated Failure Recovery Demonstration
-Run the failure recovery test suite live:
+Run the simulated end-to-end release + rollback CLI and recovery test suite live:
 
 ```bash
+npx tsx engine/cli.ts release-simulate
 npx vitest run tests/engine/release-manager.test.ts
 ```
 

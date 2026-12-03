@@ -60,7 +60,7 @@ LeanDeploy directly uses the official **AWS CDK v2 Construct Library** (`aws-cdk
 1. **L2 Curated Constructs** (`aws-cdk-lib`):
    - `aws-lambda-nodejs.NodejsFunction` with explicit `Runtime.NODEJS_24_X` and local `esbuild` bundling (`forceDockerBundling: false`).
    - `aws-s3.Bucket` with `BucketEncryption.S3_MANAGED`, `BlockPublicAccess.BLOCK_ALL`, `enforceSSL: true`, `versioned: true`, `RemovalPolicy.RETAIN`, and prefix-scoped `LifecycleRule` (`tmp/`).
-   - `aws-codebuild.Project` with `ComputeType.SMALL`, `LinuxBuildImage.STANDARD_7_0`, `Source.s3(...)`, `Artifacts.s3(...)`, and `Duration.minutes(10)`.
+   - `aws-codebuild.Project` with `ComputeType.SMALL`, `LinuxBuildImage.STANDARD_8_0` (`nodejs: 24`), `Source.s3(...)`, `Artifacts.s3(...)`, and `Duration.minutes(10)`.
    - `aws-iam.Role` and `aws-logs.LogGroup` (`RetentionDays.ONE_WEEK`) with explicit `.grantWrite(...)` scoped solely to each resource's log group ARN.
 2. **Custom L3 Patterns**:
    - `LeanLambdaService` (`infra/lib/constructs/lean-lambda-service.ts`) composes a `NodejsFunction`, dedicated least-privilege `iam.Role`, and 7-day `logs.LogGroup` into one repeatable unit.

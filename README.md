@@ -4,7 +4,7 @@
 
 LeanDeploy models static workspace dependencies and Git diffs to build, package, smoke-test, and deploy only impacted serverless workloads while guarding multi-service Lambda releases with S3-backed state locking, recovery journals, and automatic compensating rollback.
 
-> **Current Status:** All local MVP milestones (baseline CI/CD pipeline, dependency intelligence engine, cost-aware selective builds, release/recovery orchestrator, multi-strategy benchmarks, CLI/HTML showcase dashboard, and documentation) are implemented and verified locally (`91` Vitest tests passing). Cloud infrastructure (`LeanDeployStack` with 3 Node.js 24 Lambda functions and `ArtifactsBucket`) is deployed in `ap-south-1`; cloud deployment of `LeanDeployPipelineStack` and live SDK alias release execution await explicit approval.
+> **Current Status:** All local MVP milestones (baseline CI/CD pipeline, dependency intelligence engine, cost-aware selective builds, release/recovery orchestrator, multi-strategy benchmarks, CLI/HTML showcase dashboard, and documentation) are implemented and verified locally (`93` Vitest tests passing). Cloud infrastructure (`LeanDeployStack` with 3 Node.js 24 Lambda functions and `ArtifactsBucket`) is deployed in `ap-south-1`; cloud deployment of `LeanDeployPipelineStack` and live SDK alias release execution await explicit approval.
 
 ## Architecture & Documentation
 
@@ -57,7 +57,7 @@ LeanDeploy/
 │   ├── showcase/                         # CLI & static HTML showcase generator
 │   └── cli.ts                            # Unified CLI entrypoint
 ├── benchmarks/                           # Multi-strategy & failure recovery benchmark harness
-├── tests/                                # 91 Vitest unit, integration, and CDK assertion tests
+├── tests/                                # 93 Vitest unit, integration, and CDK assertion tests
 ├── docs/                                 # Architecture, dependency, cost, recovery, deploy, demo guides
 └── buildspec.yml                         # AWS CodeBuild specification
 ```
@@ -81,8 +81,9 @@ npm run pipeline:baseline
 npm run pipeline:intelligent -- --files packages/shared/text.ts
 npm run pipeline:compare -- --files packages/shared/text.ts
 
-# Benchmarks & local showcase dashboard
+# Benchmarks, simulated recovery & local showcase dashboard
 npm run benchmark
+npm run release:simulate
 npm run showcase
 npm run showcase:serve
 ```

@@ -79,6 +79,17 @@ npx tsx engine/cli.ts release-init-baseline --commit $(git rev-parse HEAD) --pro
 # Build intelligent artifacts and execute safe release with smoke checks & rollback protection
 npm run pipeline:intelligent -- --files packages/shared/text.ts
 npx tsx engine/cli.ts release-apply --profile leandeploy --region ap-south-1
+
+# Recover an interrupted release from its persisted S3 recovery journal (if needed)
+npx tsx engine/cli.ts release-recover --release-id <RELEASE_ID> --env dev --profile leandeploy --region ap-south-1
+```
+
+### 5. Protecting SDK-Managed Code During Subsequent CDK Updates
+
+Pass active S3 release artifacts via context when updating `LeanDeployStack` infrastructure after SDK releases are active:
+
+```bash
+npx cdk deploy LeanDeployStack -c leandeploy:pinnedArtifactsFile=.leandeploy/pinned-artifacts.json --profile leandeploy --region ap-south-1
 ```
 
 ## Retained S3 Bucket Cleanup Procedure
