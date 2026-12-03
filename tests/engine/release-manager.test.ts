@@ -447,4 +447,136 @@ describe('engine/release ReleaseManager', () => {
       }),
     ).rejects.toThrow(StaleDeploymentPlanError);
   });
+
+  it('reconciles live aliases promoted before crash even when promoted=false in persisted recovery journal', async () => {
+    const lambda = new InMemoryLambdaAdapter();
+    const store = new InMemoryStateStoreAdapter();
+    const manager = new ReleaseManager(lambda, store);
+
+    await manager.initializeBaselineRelease({
+      environment: 'dev',
+      baselineCommit: SHA_V1,
+    });
+
+    // Simulate candidate publishing + live promotion of BOTH services on AWS,
+    // where the process crashed BEFORE persisting promoted=true for utility-service
+    // (or before persisting promoted=true for any entry).
+    await lambda.updateAlias('leandeploy-text-service', 'live', '2');
+    await lambda.updateAlias('leandeploy-utility-service', 'live', '2');
+
+    await saveRecoveryJournal(store, {
+      schemaVersion: '1.0',
+      releaseId: 'rel-crashed-before-journal',
+      environment: 'dev',
+      baseCommit: SHA_V1,
+      targetCommit: SHA_V2,
+      aliasName: 'live',
+      status: 'PROMOTING',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      entries: [
+        {
+          service: 'text-service',
+          functionName: 'leandeploy-text-service',
+          previousLiveVersion: '1',
+          candidateVersion: '2',
+          promoted: false,
+          rolledBack: false,
+        },
+        {
+          service: 'utility-service',
+          functionName: 'leandeploy-utility-service',
+          previousLiveVersion: '1',
+          candidateVersion: '2',
+          promoted: false,
+          rolledBack: false,
+        },
+      ],
+    });
+
+    const recovered = await manager.recoverInterruptedRelease('dev', 'rel-crashed-before-journal');
+    expect(recovered.status).toBe('ROLLED_BACK');
+    expect((await lambda.getAlias('leandeploy-text-service', 'live'))?.functionVersion).toBe('1');
+    expect((await lambda.getAlias('leandeploy-utility-service', 'live'))?.functionVersion).toBe('1');
+    expect(recovered.entries.every((e) => e.promoted && e.rolledBack)).toBe(true);
+  });
+
+  it('reconciles interrupted rollback idempotently and refuses unexpected out-of-band alias drift', async () => {
+    const lambda = new InMemoryLambdaAdapter();
+    const store = new InMemoryStateStoreAdapter();
+    const manager = new ReleaseManager(lambda, store);
+
+    await manager.initializeBaselineRelease({
+      environment: 'dev',
+      baselineCommit: SHA_V1,
+    });
+
+    // Case 1: Alias was already rolled back on AWS before rolledBack=true was written to journal.
+    await lambda.updateAlias('leandeploy-utility-service', 'live', '2');
+    await saveRecoveryJournal(store, {
+      schemaVersion: '1.0',
+      releaseId: 'rel-mid-rollback',
+      environment: 'dev',
+      baseCommit: SHA_V1,
+      targetCommit: SHA_V2,
+      aliasName: 'live',
+      status: 'ROLLING_BACK',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      entries: [
+        {
+          service: 'text-service',
+          functionName: 'leandeploy-text-service',
+          previousLiveVersion: '1',
+          candidateVersion: '2',
+          promoted: true,
+          rolledBack: false,
+        },
+        {
+          service: 'utility-service',
+          functionName: 'leandeploy-utility-service',
+          previousLiveVersion: '1',
+          candidateVersion: '2',
+          promoted: true,
+          rolledBack: false,
+        },
+      ],
+    });
+
+    const recovered = await manager.recoverInterruptedRelease('dev', 'rel-mid-rollback');
+    expect(recovered.status).toBe('ROLLED_BACK');
+    expect((await lambda.getAlias('leandeploy-utility-service', 'live'))?.functionVersion).toBe('1');
+    expect(recovered.entries.every((e) => e.rolledBack)).toBe(true);
+
+    // Case 2: Out-of-band version '99' on AWS must fail recovery with ReleaseStateMismatchError.
+    await lambda.updateAlias('leandeploy-text-service', 'live', '99');
+    await saveRecoveryJournal(store, {
+      schemaVersion: '1.0',
+      releaseId: 'rel-drift-during-recovery',
+      environment: 'dev',
+      baseCommit: SHA_V1,
+      targetCommit: SHA_V2,
+      aliasName: 'live',
+      status: 'PROMOTING',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      entries: [
+        {
+          service: 'text-service',
+          functionName: 'leandeploy-text-service',
+          previousLiveVersion: '1',
+          candidateVersion: '2',
+          promoted: false,
+          rolledBack: false,
+        },
+      ],
+    });
+
+    await expect(
+      manager.recoverInterruptedRelease('dev', 'rel-drift-during-recovery'),
+    ).rejects.toThrow(ReleaseStateMismatchError);
+    const failedJournal = await loadRecoveryJournal(store, 'dev', 'rel-drift-during-recovery');
+    expect(failedJournal?.status).toBe('RECOVERY_FAILED');
+    expect((await lambda.getAlias('leandeploy-text-service', 'live'))?.functionVersion).toBe('99');
+  });
 });

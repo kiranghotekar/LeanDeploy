@@ -613,7 +613,11 @@ export class ReleaseManager {
           `Recovery journal "${releaseId}" not found in environment "${environment}".`,
         );
       }
-      if (journal.status === 'COMMITTED' || journal.status === 'ROLLED_BACK') {
+      if (
+        journal.status === 'COMMITTED' ||
+        journal.status === 'ROLLED_BACK' ||
+        journal.status === 'ABORTED_PRE_PROMOTION'
+      ) {
         return journal;
       }
 
@@ -648,10 +652,51 @@ export class ReleaseManager {
 
     try {
       for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
-        const entry = entries[idx]!;
-        if (!entry.promoted) {
+        let entry = entries[idx]!;
+        const liveAlias = await this.lambda.getAlias(entry.functionName, journal.aliasName);
+        const actualVersion = liveAlias?.functionVersion ?? null;
+
+        // Detect live alias movement even when the process crashed after UpdateAlias/CreateAlias
+        // and before persisting `promoted=true` to the S3 recovery journal.
+        const aliasOnCandidate =
+          entry.candidateVersion !== null && actualVersion === entry.candidateVersion;
+        const aliasOnPrevious = actualVersion === entry.previousLiveVersion;
+
+        if (!aliasOnCandidate && !aliasOnPrevious) {
+          throw new ReleaseStateMismatchError(
+            `Cannot reconcile ${entry.functionName}:${journal.aliasName} during rollback: actual version "${actualVersion ?? 'missing'}" matches neither previousLiveVersion "${entry.previousLiveVersion ?? 'missing'}" nor candidateVersion "${entry.candidateVersion ?? 'missing'}".`,
+          );
+        }
+
+        if (aliasOnCandidate && !entry.promoted) {
+          entry = {
+            ...entry,
+            promoted: true,
+          };
+          entries[idx] = entry;
+        }
+
+        if (!entry.promoted && aliasOnPrevious) {
           continue;
         }
+
+        if (aliasOnPrevious && entry.promoted) {
+          if (!entry.rolledBack) {
+            entries[idx] = {
+              ...entry,
+              rolledBack: true,
+            };
+            rolledBackServices.push(entry.service);
+            rollingBackJournal = {
+              ...rollingBackJournal,
+              updatedAt: new Date().toISOString(),
+              entries: [...entries],
+            };
+            await saveRecoveryJournal(this.store, rollingBackJournal);
+          }
+          continue;
+        }
+
         if (entry.previousLiveVersion === null) {
           throw new Error(
             `Cannot automatically roll back ${entry.functionName}: no previousLiveVersion existed prior to release ${journal.releaseId}.`,
