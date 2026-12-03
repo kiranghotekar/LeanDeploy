@@ -559,13 +559,6 @@ export class ReleaseManager {
 
       try {
         await saveDeploymentState(this.store, nextState);
-        journal = {
-          ...journal,
-          status: 'COMMITTED',
-          updatedAt: committedAt,
-          entries: [...entries],
-        };
-        await saveRecoveryJournal(this.store, journal);
       } catch (stateCommitError) {
         const msg = `Live Lambda aliases promoted and verified, but persisting S3 deployment state failed: ${(stateCommitError as Error).message}`;
         try {
@@ -579,6 +572,19 @@ export class ReleaseManager {
         } catch {
           // Best-effort journal update; preserve original StateCommitError.
         }
+        throw new StateCommitError(msg);
+      }
+
+      try {
+        journal = {
+          ...journal,
+          status: 'COMMITTED',
+          updatedAt: committedAt,
+          entries: [...entries],
+        };
+        await saveRecoveryJournal(this.store, journal);
+      } catch (journalCommitError) {
+        const msg = `Live Lambda aliases and S3 deployment state committed, but persisting final COMMITTED recovery journal failed: ${(journalCommitError as Error).message}`;
         throw new StateCommitError(msg);
       }
 
@@ -619,6 +625,71 @@ export class ReleaseManager {
         journal.status === 'ABORTED_PRE_PROMOTION'
       ) {
         return journal;
+      }
+
+      const currentState = await loadDeploymentState(this.store, environment);
+
+      // Inspect both S3 deployment state and actual AWS Lambda aliases before deciding
+      // whether this release already committed forward or must roll back.
+      if (
+        currentState.lastReleaseId === journal.releaseId &&
+        currentState.lastSuccessfulCommit === journal.targetCommit
+      ) {
+        const reconciledEntries: JournalServicePlanEntry[] = [];
+        for (const entry of journal.entries) {
+          const liveAlias = await this.lambda.getAlias(entry.functionName, journal.aliasName);
+          const actualVersion = liveAlias?.functionVersion ?? null;
+          const recordedVersion = currentState.services[entry.service]?.liveVersion ?? null;
+
+          if (
+            entry.candidateVersion === null ||
+            actualVersion !== entry.candidateVersion ||
+            recordedVersion !== entry.candidateVersion
+          ) {
+            const mismatchMsg = `State/alias split-brain detected during recovery of release ${journal.releaseId} on ${entry.functionName}: S3 current-state records v${recordedVersion ?? 'missing'} for ${journal.targetCommit}, while AWS alias "${journal.aliasName}" points to v${actualVersion ?? 'missing'} (expected candidate v${entry.candidateVersion ?? 'missing'}).`;
+            const failedJournal: RecoveryJournal = {
+              ...journal,
+              status: 'RECOVERY_FAILED',
+              failureReason: mismatchMsg,
+              updatedAt: new Date().toISOString(),
+            };
+            await saveRecoveryJournal(this.store, failedJournal);
+            throw new ReleaseStateMismatchError(mismatchMsg);
+          }
+
+          reconciledEntries.push({
+            ...entry,
+            promoted: true,
+            rolledBack: false,
+          });
+        }
+
+        const committedJournal: RecoveryJournal = {
+          schemaVersion: journal.schemaVersion,
+          releaseId: journal.releaseId,
+          environment: journal.environment,
+          baseCommit: journal.baseCommit,
+          targetCommit: journal.targetCommit,
+          aliasName: journal.aliasName,
+          status: 'COMMITTED',
+          startedAt: journal.startedAt,
+          updatedAt: new Date().toISOString(),
+          entries: reconciledEntries,
+        };
+        await saveRecoveryJournal(this.store, committedJournal);
+        return committedJournal;
+      }
+
+      if (currentState.lastSuccessfulCommit !== journal.baseCommit) {
+        const staleMsg = `Refusing recovery of release "${journal.releaseId}" (baseCommit=${journal.baseCommit ?? 'null'}): S3 current-state already points to commit "${currentState.lastSuccessfulCommit ?? 'null'}" (release "${currentState.lastReleaseId ?? 'none'}").`;
+        const failedJournal: RecoveryJournal = {
+          ...journal,
+          status: 'RECOVERY_FAILED',
+          failureReason: staleMsg,
+          updatedAt: new Date().toISOString(),
+        };
+        await saveRecoveryJournal(this.store, failedJournal);
+        throw new ReleaseStateMismatchError(staleMsg);
       }
 
       const entries = journal.entries.map((e) => ({ ...e }));

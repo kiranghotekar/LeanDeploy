@@ -579,4 +579,148 @@ describe('engine/release ReleaseManager', () => {
     expect(failedJournal?.status).toBe('RECOVERY_FAILED');
     expect((await lambda.getAlias('leandeploy-text-service', 'live'))?.functionVersion).toBe('99');
   });
+
+  it('reconciles forward to COMMITTED without rolling back when current-state.json succeeded but COMMITTED journal update failed', async () => {
+    const lambda = new InMemoryLambdaAdapter();
+    const innerStore = new InMemoryStateStoreAdapter();
+    let failCommittedJournalSave = true;
+
+    const flakyJournalStore = {
+      getJson: innerStore.getJson.bind(innerStore),
+      putJsonIfAbsent: innerStore.putJsonIfAbsent.bind(innerStore),
+      deleteObject: innerStore.deleteObject.bind(innerStore),
+      putArtifactBuffer: innerStore.putArtifactBuffer.bind(innerStore),
+      async putJson(key: string, value: unknown): Promise<void> {
+        if (
+          failCommittedJournalSave &&
+          key === getJournalObjectKey('dev', 'rel-journal-commit-fail') &&
+          typeof value === 'object' &&
+          value !== null &&
+          (value as { status?: string }).status === 'COMMITTED'
+        ) {
+          throw new Error('Simulated S3 failure when writing final COMMITTED recovery journal');
+        }
+        await innerStore.putJson(key, value);
+      },
+    };
+
+    const manager = new ReleaseManager(lambda, flakyJournalStore);
+    await manager.initializeBaselineRelease({
+      environment: 'dev',
+      baselineCommit: SHA_V1,
+    });
+
+    await expect(
+      manager.executeRelease({
+        releaseId: 'rel-journal-commit-fail',
+        environment: 'dev',
+        manifest: trustedSharedManifest,
+        repoRoot,
+      }),
+    ).rejects.toThrow(StateCommitError);
+
+    // S3 current-state.json is already updated to SHA_V2 / v2, while journal stayed PROMOTING.
+    const persistedState = await innerStore.getJson<{ lastSuccessfulCommit: string; lastReleaseId: string }>(
+      'state/deployments/dev/current-state.json',
+    );
+    expect(persistedState?.lastSuccessfulCommit).toBe(SHA_V2);
+    expect(persistedState?.lastReleaseId).toBe('rel-journal-commit-fail');
+    expect((await loadRecoveryJournal(innerStore, 'dev', 'rel-journal-commit-fail'))?.status).toBe(
+      'PROMOTING',
+    );
+
+    // Clear transient S3 fault and run recovery: must verify AWS aliases == v2 + S3 state == v2 and mark COMMITTED.
+    failCommittedJournalSave = false;
+    const recovered = await manager.recoverInterruptedRelease('dev', 'rel-journal-commit-fail');
+    expect(recovered.status).toBe('COMMITTED');
+    expect(recovered.failureReason).toBeUndefined();
+    expect(recovered.entries.every((e) => e.promoted && !e.rolledBack)).toBe(true);
+    expect((await lambda.getAlias('leandeploy-text-service', 'live'))?.functionVersion).toBe('2');
+    expect((await lambda.getAlias('leandeploy-utility-service', 'live'))?.functionVersion).toBe('2');
+  });
+
+  it('refuses forward commit or silent rollback on split-brain mismatch between current-state.json and AWS aliases', async () => {
+    const lambda = new InMemoryLambdaAdapter();
+    const store = new InMemoryStateStoreAdapter();
+    const manager = new ReleaseManager(lambda, store);
+
+    await manager.initializeBaselineRelease({
+      environment: 'dev',
+      baselineCommit: SHA_V1,
+    });
+
+    // Simulate current-state.json committed at v2, text-service at v2, but utility-service alias still on v1 (split-brain).
+    await lambda.updateAlias('leandeploy-text-service', 'live', '2');
+    await store.putJson('state/deployments/dev/current-state.json', {
+      schemaVersion: '1.0',
+      environment: 'dev',
+      lastSuccessfulCommit: SHA_V2,
+      lastReleaseId: 'rel-split-brain',
+      updatedAt: new Date().toISOString(),
+      services: {
+        'image-service': {
+          service: 'image-service',
+          functionName: 'leandeploy-image-service',
+          liveVersion: '1',
+          previousVersion: null,
+          artifactZipSha256: 'hash1',
+          updatedAt: new Date().toISOString(),
+        },
+        'text-service': {
+          service: 'text-service',
+          functionName: 'leandeploy-text-service',
+          liveVersion: '2',
+          previousVersion: '1',
+          artifactZipSha256: 'hash2',
+          updatedAt: new Date().toISOString(),
+        },
+        'utility-service': {
+          service: 'utility-service',
+          functionName: 'leandeploy-utility-service',
+          liveVersion: '2',
+          previousVersion: '1',
+          artifactZipSha256: 'hash3',
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    });
+    await saveRecoveryJournal(store, {
+      schemaVersion: '1.0',
+      releaseId: 'rel-split-brain',
+      environment: 'dev',
+      baseCommit: SHA_V1,
+      targetCommit: SHA_V2,
+      aliasName: 'live',
+      status: 'PROMOTING',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      entries: [
+        {
+          service: 'text-service',
+          functionName: 'leandeploy-text-service',
+          previousLiveVersion: '1',
+          candidateVersion: '2',
+          promoted: true,
+          rolledBack: false,
+        },
+        {
+          service: 'utility-service',
+          functionName: 'leandeploy-utility-service',
+          previousLiveVersion: '1',
+          candidateVersion: '2',
+          promoted: false,
+          rolledBack: false,
+        },
+      ],
+    });
+
+    await expect(manager.recoverInterruptedRelease('dev', 'rel-split-brain')).rejects.toThrow(
+      ReleaseStateMismatchError,
+    );
+    expect((await loadRecoveryJournal(store, 'dev', 'rel-split-brain'))?.status).toBe(
+      'RECOVERY_FAILED',
+    );
+    expect((await lambda.getAlias('leandeploy-text-service', 'live'))?.functionVersion).toBe('2');
+    expect((await lambda.getAlias('leandeploy-utility-service', 'live'))?.functionVersion).toBe('1');
+  });
 });
