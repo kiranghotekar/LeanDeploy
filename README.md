@@ -1,179 +1,88 @@
 # LeanDeploy
 
-An AWS CDK-driven, cost-aware intelligent CI/CD framework featuring dependency-aware deployment orchestration and automated failure recovery.
+**LeanDeploy: An AWS CDK-Driven Cost-Aware Intelligent CI/CD Framework with Dependency-Aware Deployment and Automated Failure Recovery.**
 
-## Purpose
+LeanDeploy models static workspace dependencies and Git diffs to build, package, smoke-test, and deploy only impacted serverless workloads while guarding multi-service Lambda releases with S3-backed state locking, recovery journals, and automatic compensating rollback.
 
-LeanDeploy models service and package dependencies so CI/CD pipelines build and deploy only impacted components, keep AWS execution costs bounded, and recover automatically from deployment or runtime failures using AWS-native services.
+> **Current Status:** All local MVP milestones (baseline CI/CD pipeline, dependency intelligence engine, cost-aware selective builds, release/recovery orchestrator, multi-strategy benchmarks, CLI/HTML showcase dashboard, and documentation) are implemented and verified locally (`91` Vitest tests passing). Cloud infrastructure (`LeanDeployStack` with 3 Node.js 24 Lambda functions and `ArtifactsBucket`) is deployed in `ap-south-1`; cloud deployment of `LeanDeployPipelineStack` and live SDK alias release execution await explicit approval.
 
-> **Current Status:** Sample Lambda workloads, core AWS CDK infrastructure, and local Vitest unit/assertion tests are implemented and verified locally (account-agnostic synthesis targeting `ap-south-1`). Phase 01 remains open until cloud deployment and live Lambda invocation verification are completed.
+## Architecture & Documentation
+
+- [Architecture & CDK Evaluation](docs/architecture.md) — System Mermaid diagram, AWS CDK v2 Construct Library/Toolkit usage, and official AWS CDK Blocks evaluation.
+- [Dependency Intelligence Engine](docs/dependency-engine.md) — Import verification, cycle detection, reverse traversal, Git baseline checks, and change-impact matrix.
+- [Cost-Aware Build Analysis](docs/cost-analysis.md) — Benchmark methodology separating actual measurements from modeled AWS costs across 5 scenarios.
+- [Automated Failure Recovery](docs/failure-recovery.md) — Sequence diagram, non-atomicity of multi-Lambda aliases, S3 locks/journals, compensating rollback, and CDK ownership boundary.
+- [Deployment Guide](docs/deployment-guide.md) — IAM permission requirements, stack deployment commands, and retained S3 bucket cleanup procedure.
+- [Live Showcase Demo Guide](docs/demo-guide.md) — Timed 5-to-7-minute faculty demonstration script.
 
 ## Technology Stack
 
 - **Language & Runtime:** TypeScript, Node.js 24 (`nodejs24.x` Lambda runtime, `@types/node` v24)
-- **Infrastructure as Code:** AWS CDK v2 (`aws-cdk-lib`, `constructs`, `aws-cdk`) with local `esbuild` bundling
-- **AWS Services:** AWS Lambda, Amazon S3, AWS IAM, Amazon CloudWatch Logs (CodeBuild and the dependency engine will be added in later phases)
-- **Testing & Tooling:** Vitest, `tsx`
+- **Infrastructure as Code:** AWS CDK v2 (`aws-cdk-lib`, `constructs`, `aws-cdk`)
+- **AWS SDK & Services:** AWS SDK v3 (`@aws-sdk/client-lambda`, `@aws-sdk/client-s3`, `@aws-sdk/credential-providers`), AWS Lambda, Amazon S3, AWS CodeBuild, AWS IAM, Amazon CloudWatch Logs
+- **Build, Packaging & Testing:** `esbuild`, `jszip`, `tsx`, Vitest
 
 ## Implemented Workloads
 
-### Shared Utilities (`packages/shared/text.ts`)
+- **`services/image-service/handler.ts`** (`leandeploy-image-service`): Independent bounded grayscale pixel inverter (`0–255`, max `4096` pixels). Sample `{ "pixels": [0, 64, 128, 255] }` -> `{ "pixelCount": 4, "invertedPixels": [255, 191, 127, 0] }`.
+- **`services/text-service/handler.ts`** (`leandeploy-text-service`): Imports `packages/shared/text.ts`; normalizes text and computes counts. Sample `{ "text": "  Lean   Deploy\nCI/CD  framework  " }` -> `{ "normalizedText": "Lean Deploy CI/CD framework", "wordCount": 4, "characterCount": 27 }`.
+- **`services/utility-service/handler.ts`** (`leandeploy-utility-service`): Imports `packages/shared/text.ts`; computes SHA-256 hex digest. Sample `{ "text": "  hello   world  " }` -> `{ "normalizedText": "hello world", "algorithm": "sha256", "hash": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9" }`.
 
-Provides reusable, bounded text validation and normalization (`MAX_TEXT_LENGTH = 10,000` characters) consumed by `text-service` and `utility-service`:
+## Measured Benchmark Summary
 
-- Rejects non-object payloads, missing or non-string `text` fields, texts exceeding 10,000 characters, and empty/whitespace-only inputs with `TextValidationError`.
-- Applies deterministic Unicode NFC normalization, trims leading/trailing whitespace, and collapses consecutive whitespace into single spaces.
-
-### 1. `leandeploy-image-service` (`services/image-service/handler.ts`)
-
-Independent workload (no imports from `packages/shared`) that accepts a bounded array (`1` to `4096` elements) of integer grayscale pixel values (`0–255`) and inverts each pixel via `255 - value`.
-
-- **Sample Input:**
-
-  ```json
-  { "pixels": [0, 64, 128, 255] }
-  ```
-
-- **Expected Output:**
-
-  ```json
-  {
-    "pixelCount": 4,
-    "invertedPixels": [255, 191, 127, 0]
-  }
-  ```
-
-- **Validation Errors (`ImageValidationError`):** Rejects non-objects, non-array or empty `pixels`, arrays exceeding `4096` elements, floats, `NaN`/`Infinity`, non-numbers, or integers outside `0–255`.
-
-### 2. `leandeploy-text-service` (`services/text-service/handler.ts`)
-
-Normalizes input text using `packages/shared/text.ts` and returns deterministic word and character counts.
-
-- **Sample Input:**
-
-  ```json
-  { "text": "  Lean   Deploy\nCI/CD  framework  " }
-  ```
-
-- **Expected Output:**
-
-  ```json
-  {
-    "normalizedText": "Lean Deploy CI/CD framework",
-    "wordCount": 4,
-    "characterCount": 27
-  }
-  ```
-
-### 3. `leandeploy-utility-service` (`services/utility-service/handler.ts`)
-
-Normalizes input text using `packages/shared/text.ts` and computes its deterministic SHA-256 hex digest with Node.js `node:crypto`.
-
-- **Sample Input:**
-
-  ```json
-  { "text": "  hello   world  " }
-  ```
-
-- **Expected Output:**
-
-  ```json
-  {
-    "normalizedText": "hello world",
-    "algorithm": "sha256",
-    "hash": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
-  }
-  ```
-
-## Core AWS Infrastructure (`LeanDeployStack`)
-
-- **Reusable Construct (`infra/lib/constructs/lean-lambda-service.ts`):** Provisions a `NodejsFunction` (`Runtime.NODEJS_24_X`, local `esbuild` CJS bundling targeting `node24`, `128` MB memory, `10`s timeout), a dedicated `iam.Role` scoped exclusively to `logs:CreateLogStream` and `logs:PutLogEvents` on its own log group, and an explicit CloudWatch `LogGroup` (`/aws/lambda/leandeploy-<service>`, 7-day retention).
-- **Workload Functions:** `leandeploy-image-service`, `leandeploy-text-service`, and `leandeploy-utility-service`. None of the sample handlers are granted S3 permissions, and no Lambda aliases or published versions are created yet.
-- **Private Artifact & State Bucket (`ArtifactsBucket`):** S3-managed AES-256 encryption, `BLOCK_ALL` public access block, SSL-only bucket policy (`aws:SecureTransport: false` denied), versioning enabled, `RemovalPolicy.RETAIN`, and a lifecycle rule expiring **only** `tmp/` objects/noncurrent versions after 7 days (leaving `state/` deployment metadata and `releases/` rollback artifacts untouched).
-- **Stack Outputs:** `ImageServiceFunctionName`, `TextServiceFunctionName`, `UtilityServiceFunctionName`, and `ArtifactsBucketName`.
-
-### Retained S3 Bucket Cleanup Procedure
-
-Because `ArtifactsBucket` uses `RemovalPolicy.RETAIN` and versioning, deleting the CloudFormation stack leaves the bucket intact to protect deployment state and rollback artifacts. To delete it permanently when decommissioning:
-
-```bash
-# 1. Replace <BUCKET_NAME> with the ArtifactsBucketName stack output
-BUCKET_NAME="<BUCKET_NAME>"
-
-# 2. Delete all object versions (requires jq or AWS CLI query + xargs)
-aws s3api list-object-versions \
-  --bucket "$BUCKET_NAME" \
-  --profile leandeploy \
-  --region ap-south-1 \
-  --query '{Objects: Versions[].{Key:Key,VersionId:VersionId}}' \
-  --output json > versions.json
-aws s3api delete-objects --bucket "$BUCKET_NAME" --delete file://versions.json --profile leandeploy --region ap-south-1
-
-# 3. Delete all delete markers (if present)
-aws s3api list-object-versions \
-  --bucket "$BUCKET_NAME" \
-  --profile leandeploy \
-  --region ap-south-1 \
-  --query '{Objects: DeleteMarkers[].{Key:Key,VersionId:VersionId}}' \
-  --output json > markers.json
-aws s3api delete-objects --bucket "$BUCKET_NAME" --delete file://markers.json --profile leandeploy --region ap-south-1
-
-# 4. Delete the empty bucket and clean up temporary JSON files
-aws s3api delete-bucket --bucket "$BUCKET_NAME" --profile leandeploy --region ap-south-1
-rm -f versions.json markers.json
-```
+Across five reproducible scenarios (`image-handler`, `text-handler`, `shared-text`, `global-lockfile`, `docs-only`):
+- **Conventional Full Build:** `15` service builds | `512.08 ms` measured | `37,360` ZIP bytes | `$0.031404` modeled AWS cost
+- **Simple Path-Based CI:** `8` service builds | `235.03 ms` measured | `19,847` ZIP bytes | `$0.022579` modeled AWS cost
+- **LeanDeploy Intelligent:** `7` service builds (`8` skipped) | `224.55 ms` measured | `17,385` ZIP bytes | `$0.021320` modeled AWS cost (**32.11%** modeled cost reduction vs conventional)
+- **Failure Recovery Benchmark:** Automated compensating rollback across partial promotion restored `live` aliases in `5.24 ms` locally while preserving the last successful baseline commit.
 
 ## Directory Structure
 
 ```text
 LeanDeploy/
 ├── infra/
-│   ├── bin/
-│   │   └── leandeploy.ts                 # CDK app entry point (ap-south-1)
+│   ├── bin/leandeploy.ts                 # CDK app (LeanDeployStack + LeanDeployPipelineStack)
 │   └── lib/
 │       ├── constructs/
-│       │   └── lean-lambda-service.ts    # Reusable Node.js 24 Lambda construct
-│       └── leandeploy-stack.ts           # Core LeanDeploy CDK stack
-├── services/
-│   ├── image-service/handler.ts          # Independent pixel-inversion Lambda
-│   ├── text-service/handler.ts           # Text normalization & count Lambda
-│   └── utility-service/handler.ts        # Normalized text SHA-256 Lambda
-├── packages/
-│   └── shared/text.ts                    # Shared bounded text validation & normalization
-├── tests/
-│   ├── infra/leandeploy-stack.test.ts    # CDK Template assertion tests
-│   ├── packages/shared-text.test.ts      # Shared utility unit tests
-│   └── services/                         # Handler unit tests
-├── engine/                               # Deployment/recovery engine (upcoming phase)
-├── benchmarks/                           # Cost & performance benchmarks (upcoming phase)
-├── docs/                                 # Architecture docs (upcoming phase)
-├── cdk.json                              # AWS CDK CLI configuration and watch paths
-├── tsconfig.json                         # TypeScript compiler configuration
-├── vitest.config.mts                     # Vitest runner configuration
-└── package.json                          # Dependencies and npm scripts
+│       │   ├── lean-lambda-service.ts    # Node.js 24 Lambda + isolated IAM + 7-day LogGroup
+│       │   └── lean-codebuild-pipeline.ts# Cost-capped CodeBuild construct (SMALL, 10m, S3 source)
+│       ├── leandeploy-stack.ts           # Core workloads & private retained S3 bucket
+│       └── leandeploy-pipeline-stack.ts  # Isolated CodeBuild CI/CD pipeline stack
+├── services/                             # Three TypeScript Lambda workloads
+├── packages/shared/text.ts               # Shared bounded text validation & normalization
+├── engine/
+│   ├── dependency/                       # Graph, import scanner, git diff analyzer, planner
+│   ├── pipeline/                         # esbuild/jszip packager, cache reuse, cost model
+│   ├── release/                          # AWS SDK v3 release manager, locks, recovery journal
+│   ├── showcase/                         # CLI & static HTML showcase generator
+│   └── cli.ts                            # Unified CLI entrypoint
+├── benchmarks/                           # Multi-strategy & failure recovery benchmark harness
+├── tests/                                # 91 Vitest unit, integration, and CDK assertion tests
+├── docs/                                 # Architecture, dependency, cost, recovery, deploy, demo guides
+└── buildspec.yml                         # AWS CodeBuild specification
 ```
 
-## Local Setup & Verification Commands
+## Quick Commands
 
 ```bash
-# Install dependencies
-npm install
-
-# Run TypeScript type checking
+# Typecheck, build, and test
 npm run typecheck
-
-# Compile TypeScript to dist/
 npm run build
-
-# Run Vitest unit and CDK assertion tests
 npm test
 
-# List CDK stacks
+# CDK synthesis & diff (ap-south-1)
 npm run cdk:ls
-
-# Synthesize CloudFormation template locally (account-agnostic, ap-south-1)
 npm run cdk:synth
-
-# Compare synthesized stack against deployed resources (uses profile leandeploy)
 npm run cdk:diff
+
+# Dependency planner & selective pipelines (local, zero AWS cost)
+npm run plan -- --files packages/shared/text.ts
+npm run pipeline:baseline
+npm run pipeline:intelligent -- --files packages/shared/text.ts
+npm run pipeline:compare -- --files packages/shared/text.ts
+
+# Benchmarks & local showcase dashboard
+npm run benchmark
+npm run showcase
+npm run showcase:serve
 ```
