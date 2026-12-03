@@ -7,6 +7,13 @@ import { describe, expect, it } from 'vitest';
 import { compareBuilds, runBuildPipeline } from '../../engine/pipeline/builder';
 import { DEFAULT_COST_MODEL } from '../../engine/pipeline/cost-model';
 import { packageRepositorySourceZip } from '../../engine/pipeline/packager';
+import { createDeploymentPlan } from '../../engine/dependency/planner';
+import {
+  InMemoryLambdaAdapter,
+  InMemoryStateStoreAdapter,
+} from '../../engine/release/in-memory-adapters';
+import { ReleaseManager } from '../../engine/release/release-manager';
+import { ReleaseValidationError } from '../../engine/release/state-store';
 import type { SourceMetadata } from '../../engine/types';
 
 describe('engine/pipeline cost-aware builds', () => {
@@ -102,15 +109,39 @@ describe('engine/pipeline cost-aware builds', () => {
 
   it('packages repository source zip while excluding node_modules, dist, cdk.out, and secrets', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leandeploy-srczip-'));
+    const tmpGitRepo = path.join(tmpDir, 'repo');
     try {
+      fs.mkdirSync(path.join(tmpGitRepo, 'packages', 'shared'), { recursive: true });
+      fs.mkdirSync(path.join(tmpGitRepo, 'services', 'image-service'), { recursive: true });
+      fs.mkdirSync(path.join(tmpGitRepo, 'node_modules', 'dummy'), { recursive: true });
+      fs.mkdirSync(path.join(tmpGitRepo, 'dist'), { recursive: true });
+      fs.mkdirSync(path.join(tmpGitRepo, 'cdk.out'), { recursive: true });
+
+      fs.writeFileSync(path.join(tmpGitRepo, 'buildspec.yml'), 'version: 0.2\n');
+      fs.writeFileSync(path.join(tmpGitRepo, 'package.json'), '{"name":"zip-test","version":"1.0.0"}\n');
+      fs.writeFileSync(path.join(tmpGitRepo, 'packages', 'shared', 'text.ts'), 'export const ok = true;\n');
+      fs.writeFileSync(path.join(tmpGitRepo, 'services', 'image-service', 'handler.ts'), 'export const handler = async () => ({});\n');
+      fs.writeFileSync(path.join(tmpGitRepo, 'node_modules', 'dummy', 'index.js'), 'module.exports = {};\n');
+      fs.writeFileSync(path.join(tmpGitRepo, 'dist', 'index.js'), 'console.log("dist");\n');
+      fs.writeFileSync(path.join(tmpGitRepo, 'cdk.out', 'manifest.json'), '{}');
+      fs.writeFileSync(path.join(tmpGitRepo, '.env'), 'SECRET=should_not_be_packaged\n');
+
+      const git = (args: string[]): string =>
+        execFileSync('git', args, { cwd: tmpGitRepo, encoding: 'utf8' }).trim();
+      git(['init', '-b', 'main']);
+      git(['config', 'user.name', 'LeanDeploy Test']);
+      git(['config', 'user.email', 'test@leandeploy.local']);
+      git(['add', 'buildspec.yml', 'package.json', 'packages', 'services']);
+      git(['commit', '-m', 'init source packaging test repo']);
+
       const zipPath = path.join(tmpDir, 'source.zip');
       const result = await packageRepositorySourceZip({
-        repoRoot,
+        repoRoot: tmpGitRepo,
         outputZipPath: zipPath,
         allowDirty: true,
       });
 
-      expect(result.fileCount).toBeGreaterThan(5);
+      expect(result.fileCount).toBe(4);
       const zip = await JSZip.loadAsync(fs.readFileSync(zipPath));
       const names = Object.keys(zip.files);
       expect(names).toContain('buildspec.yml');
@@ -249,4 +280,160 @@ describe('engine/pipeline cost-aware builds', () => {
       fs.rmSync(tmpExtracted, { recursive: true, force: true });
     }
   });
+
+  it('respects explicit test overrides in an extracted CodeBuild workspace without .git while preserving live release provenance guards', async () => {
+    const tmpGit = fs.mkdtempSync(path.join(os.tmpdir(), 'leandeploy-cb-override-git-'));
+    const tmpWork = fs.mkdtempSync(path.join(os.tmpdir(), 'leandeploy-cb-override-work-'));
+    try {
+      const git = (args: string[]): string =>
+        execFileSync('git', args, { cwd: tmpGit, encoding: 'utf8' }).trim();
+      git(['init', '-b', 'main']);
+      git(['config', 'user.name', 'LeanDeploy Test']);
+      git(['config', 'user.email', 'test@leandeploy.local']);
+
+      fs.mkdirSync(path.join(tmpGit, 'packages', 'shared'), { recursive: true });
+      fs.mkdirSync(path.join(tmpGit, 'services', 'image-service'), { recursive: true });
+      fs.mkdirSync(path.join(tmpGit, 'services', 'text-service'), { recursive: true });
+      fs.mkdirSync(path.join(tmpGit, 'services', 'utility-service'), { recursive: true });
+
+      fs.writeFileSync(
+        path.join(tmpGit, 'package.json'),
+        JSON.stringify({ name: 'cb-override-test', version: '1.0.0', dependencies: {} }),
+      );
+      fs.writeFileSync(path.join(tmpGit, 'package-lock.json'), '{}');
+      fs.writeFileSync(path.join(tmpGit, 'tsconfig.json'), '{}');
+      fs.copyFileSync(
+        path.join(repoRoot, 'packages', 'shared', 'text.ts'),
+        path.join(tmpGit, 'packages', 'shared', 'text.ts'),
+      );
+      fs.copyFileSync(
+        path.join(repoRoot, 'services', 'image-service', 'handler.ts'),
+        path.join(tmpGit, 'services', 'image-service', 'handler.ts'),
+      );
+      fs.copyFileSync(
+        path.join(repoRoot, 'services', 'text-service', 'handler.ts'),
+        path.join(tmpGit, 'services', 'text-service', 'handler.ts'),
+      );
+      fs.copyFileSync(
+        path.join(repoRoot, 'services', 'utility-service', 'handler.ts'),
+        path.join(tmpGit, 'services', 'utility-service', 'handler.ts'),
+      );
+
+      git(['add', '.']);
+      git(['commit', '-m', 'base']);
+      const baseSha = git(['rev-parse', 'HEAD']);
+
+      fs.appendFileSync(path.join(tmpGit, 'services', 'image-service', 'handler.ts'), '\n// v2\n');
+      git(['add', '.']);
+      git(['commit', '-m', 'image change']);
+      const headSha = git(['rev-parse', 'HEAD']);
+
+      const zipPath = path.join(tmpWork, 'leandeploy-source.zip');
+      await packageRepositorySourceZip({
+        repoRoot: tmpGit,
+        outputZipPath: zipPath,
+        baseCommit: baseSha,
+      });
+
+      const extractedRoot = path.join(tmpWork, 'extracted');
+      const loadedZip = await JSZip.loadAsync(fs.readFileSync(zipPath));
+      for (const [relPath, entry] of Object.entries(loadedZip.files)) {
+        if (entry.dir) continue;
+        const dest = path.join(extractedRoot, relPath);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, await entry.async('nodebuffer'));
+      }
+
+      // 1. Inside CodeBuild (no .git, .leandeploy/source-metadata.json present):
+      // explicit baseCommit=null must fall back to "missing", NOT auto-load source-metadata.
+      const missingPlan = createDeploymentPlan({
+        repoRoot: extractedRoot,
+        baseCommit: null,
+      });
+      expect(missingPlan.baselineStatus).toBe('missing');
+      expect(missingPlan.fallbackToFullBuild).toBe(true);
+
+      // 2. Explicit simulated test overrides must keep targetCommit/baseCommit & mark simulated-override.
+      const syntheticTarget = '2222222222222222222222222222222222222222';
+      const syntheticBase = '1111111111111111111111111111111111111111';
+      const simulatedManifest = await runBuildPipeline({
+        repoRoot: extractedRoot,
+        mode: 'intelligent',
+        outputDir: path.join(extractedRoot, 'build-artifacts', 'sim-override'),
+        reuseCache: false,
+        runChecks: false,
+        changedFilesOverride: ['packages/shared/text.ts'],
+        baseCommit: syntheticBase,
+        targetCommit: syntheticTarget,
+      });
+      expect(simulatedManifest.gitCommit).toBe(syntheticTarget);
+      expect(simulatedManifest.plan?.targetCommit).toBe(syntheticTarget);
+      expect(simulatedManifest.provenance.sourceType).toBe('simulated-override');
+      expect(simulatedManifest.provenance.targetCommit).not.toBe(headSha);
+
+      // Simulated-override manifests must still be rejected by live ReleaseManager.
+      const lambda = new InMemoryLambdaAdapter();
+      const store = new InMemoryStateStoreAdapter();
+      const manager = new ReleaseManager(lambda, store);
+      await manager.initializeBaselineRelease({
+        environment: 'dev',
+        baselineCommit: baseSha,
+      });
+      await expect(
+        manager.executeRelease({
+          environment: 'dev',
+          manifest: simulatedManifest,
+          repoRoot: extractedRoot,
+        }),
+      ).rejects.toThrow(ReleaseValidationError);
+
+      // 3. Combining changedFilesOverride with --source-metadata must throw.
+      await expect(
+        runBuildPipeline({
+          repoRoot: extractedRoot,
+          mode: 'intelligent',
+          outputDir: path.join(extractedRoot, 'build-artifacts', 'spoof-attempt'),
+          reuseCache: false,
+          runChecks: false,
+          changedFilesOverride: ['packages/shared/text.ts'],
+          sourceMetadataPath: '.leandeploy/source-metadata.json',
+        }),
+      ).rejects.toThrow(/Cannot combine changedFilesOverride/i);
+
+      // 4. Explicit --source-metadata in baseline mode builds all 3 services cleanly with trusted provenance.
+      const baselineManifest = await runBuildPipeline({
+        repoRoot: extractedRoot,
+        mode: 'baseline',
+        outputDir: path.join(extractedRoot, 'build-artifacts', 'baseline-cb'),
+        reuseCache: false,
+        runChecks: false,
+        sourceMetadataPath: '.leandeploy/source-metadata.json',
+      });
+      expect(baselineManifest.gitCommit).toBe(headSha);
+      expect(baselineManifest.provenance.sourceType).toBe('trusted-source-metadata');
+      expect(baselineManifest.actualMeasurements.servicesBuiltCount).toBe(3);
+
+      // Clean intelligent release from explicit --source-metadata succeeds cleanly.
+      const intelligentManifest = await runBuildPipeline({
+        repoRoot: extractedRoot,
+        mode: 'intelligent',
+        outputDir: path.join(extractedRoot, 'build-artifacts', 'intelligent-cb'),
+        reuseCache: false,
+        runChecks: false,
+        sourceMetadataPath: '.leandeploy/source-metadata.json',
+      });
+      expect(intelligentManifest.provenance.sourceType).toBe('trusted-source-metadata');
+      expect(intelligentManifest.plan?.summary.selectedServiceNames).toEqual(['image-service']);
+      const liveResult = await manager.executeRelease({
+        environment: 'dev',
+        manifest: intelligentManifest,
+        repoRoot: extractedRoot,
+      });
+      expect(liveResult.status).toBe('COMMITTED');
+      expect(liveResult.state.lastSuccessfulCommit).toBe(headSha);
+    } finally {
+      fs.rmSync(tmpGit, { recursive: true, force: true });
+      fs.rmSync(tmpWork, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

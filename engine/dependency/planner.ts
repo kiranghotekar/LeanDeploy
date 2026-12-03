@@ -111,11 +111,27 @@ export function createDeploymentPlan(options: CreateDeploymentPlanOptions): Depl
   let changedFiles: readonly string[];
   let diffFallbackReason: string | null = null;
 
+  if (
+    options.changedFilesOverride !== undefined &&
+    (options.sourceMetadata !== undefined || options.sourceMetadataPath !== undefined)
+  ) {
+    throw new Error(
+      'Cannot combine changedFilesOverride with trusted sourceMetadata or sourceMetadataPath.',
+    );
+  }
+
+  const hasExplicitOverrides =
+    options.changedFilesOverride !== undefined ||
+    options.baseCommit !== undefined ||
+    options.targetCommit !== undefined;
+
   const resolvedSourceMetadata =
     options.sourceMetadata ??
-    (options.sourceMetadataPath || !fs.existsSync(path.join(options.repoRoot, '.git'))
+    (options.sourceMetadataPath
       ? loadSourceMetadataIfPresent(options.repoRoot, options.sourceMetadataPath)
-      : undefined);
+      : !hasExplicitOverrides && !fs.existsSync(path.join(options.repoRoot, '.git'))
+        ? loadSourceMetadataIfPresent(options.repoRoot)
+        : undefined);
 
   if (options.changedFilesOverride !== undefined) {
     baselineStatus = 'valid';

@@ -33,6 +33,22 @@ const VALID_GIT_REF_PATTERN = /^[0-9A-Za-z._/-]{4,64}$/;
 export function analyzeGitDiff(options: AnalyzeGitDiffOptions): GitDiffAnalysis {
   const git = options.gitRunner ?? defaultGitRunner;
   const targetRef = options.targetCommit ?? 'HEAD';
+  const rawBase = options.baseCommit?.trim() ?? '';
+
+  if (rawBase.length === 0) {
+    let resolvedTarget = options.targetCommit ?? '';
+    if (!resolvedTarget) {
+      resolvedTarget = getHeadCommitSha(options.repoRoot, git);
+    }
+    return {
+      status: 'missing',
+      baseCommit: null,
+      targetCommit: resolvedTarget === 'unknown' ? targetRef : resolvedTarget,
+      changedFiles: [],
+      fallbackReason:
+        'No last successfully deployed commit baseline recorded; falling back to safe full build.',
+    };
+  }
 
   let targetCommit: string;
   try {
@@ -44,18 +60,6 @@ export function analyzeGitDiff(options: AnalyzeGitDiffOptions): GitDiffAnalysis 
       targetCommit: targetRef,
       changedFiles: [],
       fallbackReason: `Unable to resolve target Git ref "${targetRef}": ${(error as Error).message}`,
-    };
-  }
-
-  const rawBase = options.baseCommit?.trim() ?? '';
-  if (rawBase.length === 0) {
-    return {
-      status: 'missing',
-      baseCommit: null,
-      targetCommit,
-      changedFiles: [],
-      fallbackReason:
-        'No last successfully deployed commit baseline recorded; falling back to safe full build.',
     };
   }
 

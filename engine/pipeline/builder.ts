@@ -136,19 +136,44 @@ export async function runBuildPipeline(
     fs.mkdirSync(cacheDir, { recursive: true });
   }
 
-  const resolvedSourceMetadata =
-    options.sourceMetadata ??
-    (options.sourceMetadataPath || !fs.existsSync(path.join(options.repoRoot, '.git'))
-      ? loadSourceMetadataIfPresent(options.repoRoot, options.sourceMetadataPath)
-      : undefined);
-
   if (
-    resolvedSourceMetadata &&
-    !verifySourceMetadataTreeHash(options.repoRoot, resolvedSourceMetadata)
+    options.changedFilesOverride !== undefined &&
+    (options.sourceMetadata !== undefined || options.sourceMetadataPath !== undefined)
   ) {
     throw new Error(
-      `Extracted source tree does not match trusted source metadata hash (${resolvedSourceMetadata.sourceArchiveSha256}).`,
+      'Cannot combine changedFilesOverride with trusted sourceMetadata or sourceMetadataPath.',
     );
+  }
+
+  const hasExplicitOverrides =
+    options.changedFilesOverride !== undefined ||
+    options.baseCommit !== undefined ||
+    options.targetCommit !== undefined;
+
+  const resolvedSourceMetadata =
+    options.sourceMetadata ??
+    (options.sourceMetadataPath
+      ? loadSourceMetadataIfPresent(options.repoRoot, options.sourceMetadataPath)
+      : !hasExplicitOverrides && !fs.existsSync(path.join(options.repoRoot, '.git'))
+        ? loadSourceMetadataIfPresent(options.repoRoot)
+        : undefined);
+
+  if (resolvedSourceMetadata) {
+    if (!isValidFullCommitSha(resolvedSourceMetadata.targetCommit)) {
+      throw new Error(
+        `Invalid targetCommit in trusted source metadata: "${resolvedSourceMetadata.targetCommit}"`,
+      );
+    }
+    if (!resolvedSourceMetadata.gitCleanVerified) {
+      throw new Error(
+        'Trusted source metadata was not generated from a clean verified Git checkout (gitCleanVerified=false).',
+      );
+    }
+    if (!verifySourceMetadataTreeHash(options.repoRoot, resolvedSourceMetadata)) {
+      throw new Error(
+        `Extracted source tree does not match trusted source metadata hash (${resolvedSourceMetadata.sourceArchiveSha256}).`,
+      );
+    }
   }
 
   let planDurationMs = 0;
@@ -313,9 +338,9 @@ export async function runBuildPipeline(
   );
 
   const resolvedCommit =
-    resolvedSourceMetadata?.targetCommit ??
-    plan?.targetCommit ??
     options.targetCommit ??
+    plan?.targetCommit ??
+    resolvedSourceMetadata?.targetCommit ??
     getHeadCommitSha(options.repoRoot);
 
   const provenance: BuildProvenance = options.changedFilesOverride !== undefined
