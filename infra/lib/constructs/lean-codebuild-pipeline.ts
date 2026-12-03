@@ -75,6 +75,7 @@ export class LeanCodeBuildPipeline extends Construct {
     });
 
     this.role = new iam.Role(this, 'ServiceRole', {
+      roleName: `${projectName}-role`,
       assumedBy: new iam.ServicePrincipal('codebuild.amazonaws.com'),
       description: `Scoped CodeBuild service role for ${projectName}`,
     });

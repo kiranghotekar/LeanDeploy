@@ -213,6 +213,7 @@ describe('LeanDeployPipelineStack', () => {
 
     template.resourceCountIs('AWS::IAM::Role', 1);
     template.hasResourceProperties('AWS::IAM::Role', {
+      RoleName: 'leandeploy-ci-pipeline-role',
       AssumeRolePolicyDocument: {
         Statement: [
           {

@@ -12,28 +12,57 @@ import {
   acquireDeploymentLock,
   DeploymentLockError,
   getJournalObjectKey,
+  getLockObjectKey,
   loadRecoveryJournal,
+  manualClearDeploymentLock,
+  ReleaseStateMismatchError,
+  ReleaseValidationError,
   saveRecoveryJournal,
   StaleDeploymentPlanError,
+  StateCommitError,
 } from '../../engine/release/state-store';
 import type { BuildManifest } from '../../engine/types';
 
+const SHA_V1 = '1111111111111111111111111111111111111111';
+const SHA_V2 = '2222222222222222222222222222222222222222';
+const SHA_V3 = '3333333333333333333333333333333333333333';
+
 describe('engine/release ReleaseManager', () => {
   const repoRoot = process.cwd();
-  let sharedManifest: BuildManifest;
+  let trustedSharedManifest: BuildManifest;
+  let simulatedManifest: BuildManifest;
   let tmpBuildDir: string;
 
   beforeAll(async () => {
     tmpBuildDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leandeploy-rel-'));
-    sharedManifest = await runBuildPipeline({
+    const built = await runBuildPipeline({
       repoRoot,
       mode: 'intelligent',
       outputDir: tmpBuildDir,
       reuseCache: false,
       runChecks: false,
       changedFilesOverride: ['packages/shared/text.ts'],
-      targetCommit: 'commit-shared-v2',
+      baseCommit: SHA_V1,
+      targetCommit: SHA_V2,
     });
+    simulatedManifest = built;
+    trustedSharedManifest = {
+      ...built,
+      provenance: {
+        sourceType: 'trusted-source-metadata',
+        targetCommit: SHA_V2,
+        baseCommit: SHA_V1,
+        sourceArchiveSha256: 'a'.repeat(64),
+        gitCleanVerified: true,
+      },
+      plan: built.plan
+        ? {
+            ...built.plan,
+            baseCommit: SHA_V1,
+            targetCommit: SHA_V2,
+          }
+        : undefined,
+    };
   }, 20_000);
 
   it('establishes verified initial baseline v1 and executes a selective release to v2', async () => {
@@ -46,25 +75,24 @@ describe('engine/release ReleaseManager', () => {
 
     const baselineState = await manager.initializeBaselineRelease({
       environment: 'dev',
-      baselineCommit: 'commit-init-v1',
+      baselineCommit: SHA_V1,
     });
 
-    expect(baselineState.lastSuccessfulCommit).toBe('commit-init-v1');
+    expect(baselineState.lastSuccessfulCommit).toBe(SHA_V1);
     expect(baselineState.services['image-service']?.liveVersion).toBe('1');
     expect(baselineState.services['text-service']?.liveVersion).toBe('1');
     expect(baselineState.services['utility-service']?.liveVersion).toBe('1');
 
     const result = await manager.executeRelease({
       environment: 'dev',
-      manifest: sharedManifest,
+      manifest: trustedSharedManifest,
       repoRoot,
       uploadArtifactsToS3: true,
-      expectedBaseCommit: 'commit-init-v1',
     });
 
     expect(result.status).toBe('COMMITTED');
     expect(result.promotedServices).toEqual(['text-service', 'utility-service']);
-    expect(result.state.lastSuccessfulCommit).toBe('commit-shared-v2');
+    expect(result.state.lastSuccessfulCommit).toBe(SHA_V2);
     expect(result.state.services['text-service']?.liveVersion).toBe('2');
     expect(result.state.services['text-service']?.previousVersion).toBe('1');
     expect(result.state.services['utility-service']?.liveVersion).toBe('2');
@@ -79,21 +107,20 @@ describe('engine/release ReleaseManager', () => {
 
     await manager.initializeBaselineRelease({
       environment: 'dev',
-      baselineCommit: 'commit-init-v1',
+      baselineCommit: SHA_V1,
     });
 
     lambda.failCandidateSmokeFor.add('leandeploy-text-service:2');
 
     const result = await manager.executeRelease({
       environment: 'dev',
-      manifest: sharedManifest,
+      manifest: trustedSharedManifest,
       repoRoot,
-      expectedBaseCommit: 'commit-init-v1',
     });
 
     expect(result.status).toBe('ABORTED_PRE_PROMOTION');
     expect(result.promotedServices).toEqual([]);
-    expect(result.state.lastSuccessfulCommit).toBe('commit-init-v1');
+    expect(result.state.lastSuccessfulCommit).toBe(SHA_V1);
     expect((await lambda.getAlias('leandeploy-text-service', 'live'))?.functionVersion).toBe('1');
     expect((await lambda.getAlias('leandeploy-utility-service', 'live'))?.functionVersion).toBe('1');
   });
@@ -105,23 +132,21 @@ describe('engine/release ReleaseManager', () => {
 
     await manager.initializeBaselineRelease({
       environment: 'dev',
-      baselineCommit: 'commit-init-v1',
+      baselineCommit: SHA_V1,
     });
 
-    // text-service promotes to v2, then utility-service alias update fails!
     lambda.failAliasUpdateFor.add('leandeploy-utility-service:2');
 
     const result = await manager.executeRelease({
       environment: 'dev',
-      manifest: sharedManifest,
+      manifest: trustedSharedManifest,
       repoRoot,
-      expectedBaseCommit: 'commit-init-v1',
     });
 
     expect(result.status).toBe('ROLLED_BACK');
     expect(result.promotedServices).toEqual(['text-service']);
     expect(result.rolledBackServices).toEqual(['text-service']);
-    expect(result.state.lastSuccessfulCommit).toBe('commit-init-v1');
+    expect(result.state.lastSuccessfulCommit).toBe(SHA_V1);
     expect((await lambda.getAlias('leandeploy-text-service', 'live'))?.functionVersion).toBe('1');
     expect((await lambda.getAlias('leandeploy-utility-service', 'live'))?.functionVersion).toBe('1');
     expect(result.journal?.status).toBe('ROLLED_BACK');
@@ -134,22 +159,21 @@ describe('engine/release ReleaseManager', () => {
 
     await manager.initializeBaselineRelease({
       environment: 'dev',
-      baselineCommit: 'commit-init-v1',
+      baselineCommit: SHA_V1,
     });
 
     lambda.failLiveVerifyFor.add('leandeploy-utility-service:2');
 
     const result = await manager.executeRelease({
       environment: 'dev',
-      manifest: sharedManifest,
+      manifest: trustedSharedManifest,
       repoRoot,
-      expectedBaseCommit: 'commit-init-v1',
     });
 
     expect(result.status).toBe('ROLLED_BACK');
     expect(result.promotedServices).toEqual(['text-service', 'utility-service']);
     expect([...result.rolledBackServices].sort()).toEqual(['text-service', 'utility-service']);
-    expect(result.state.lastSuccessfulCommit).toBe('commit-init-v1');
+    expect(result.state.lastSuccessfulCommit).toBe(SHA_V1);
     expect((await lambda.getAlias('leandeploy-text-service', 'live'))?.functionVersion).toBe('1');
     expect((await lambda.getAlias('leandeploy-utility-service', 'live'))?.functionVersion).toBe('1');
   });
@@ -161,17 +185,16 @@ describe('engine/release ReleaseManager', () => {
 
     await manager.initializeBaselineRelease({
       environment: 'dev',
-      baselineCommit: 'commit-init-v1',
+      baselineCommit: SHA_V1,
     });
 
-    // Simulate a process crash mid-promotion after text-service moved from v1 -> v2.
     await lambda.updateAlias('leandeploy-text-service', 'live', '2');
     await saveRecoveryJournal(store, {
       schemaVersion: '1.0',
       releaseId: 'rel-crashed-01',
       environment: 'dev',
-      baseCommit: 'commit-init-v1',
-      targetCommit: 'commit-shared-v2',
+      baseCommit: SHA_V1,
+      targetCommit: SHA_V2,
       aliasName: 'live',
       status: 'PROMOTING',
       startedAt: new Date().toISOString(),
@@ -205,52 +228,211 @@ describe('engine/release ReleaseManager', () => {
     expect(getJournalObjectKey('dev', 'rel-crashed-01')).toContain('recovery-journal');
   });
 
-  it('rejects stale deployment plans and concurrent locked releases', async () => {
+  it('rejects simulated provenance, missing baselines, corrupted ZIPs, and non-SHA baseline commits', async () => {
     const lambda = new InMemoryLambdaAdapter();
     const store = new InMemoryStateStoreAdapter();
     const manager = new ReleaseManager(lambda, store);
 
-    await manager.initializeBaselineRelease({
-      environment: 'dev',
-      baselineCommit: 'commit-newer-v2',
-    });
+    await expect(
+      manager.initializeBaselineRelease({
+        environment: 'dev',
+        baselineCommit: 'unknown',
+      }),
+    ).rejects.toThrow(ReleaseValidationError);
 
+    // Real release must reject simulated-override provenance
     await expect(
       manager.executeRelease({
         environment: 'dev',
-        manifest: sharedManifest,
+        manifest: simulatedManifest,
         repoRoot,
-        expectedBaseCommit: 'commit-older-v1',
+      }),
+    ).rejects.toThrow(ReleaseValidationError);
+
+    // Real release must reject missing initial baseline in S3 state
+    await expect(
+      manager.executeRelease({
+        environment: 'dev',
+        manifest: trustedSharedManifest,
+        repoRoot,
       }),
     ).rejects.toThrow(StaleDeploymentPlanError);
 
-    await acquireDeploymentLock(store, 'dev', 'other-active-release', 60_000);
+    await manager.initializeBaselineRelease({
+      environment: 'dev',
+      baselineCommit: SHA_V1,
+    });
+
+    // Tampered ZIP SHA-256 must fail before any Lambda code update
+    const tamperedManifest: BuildManifest = {
+      ...trustedSharedManifest,
+      services: trustedSharedManifest.services.map((s) =>
+        s.service === 'text-service' ? { ...s, zipSha256: '0'.repeat(64) } : s,
+      ),
+    };
     await expect(
       manager.executeRelease({
         environment: 'dev',
-        manifest: sharedManifest,
+        manifest: tamperedManifest,
         repoRoot,
-        expectedBaseCommit: 'commit-newer-v2',
       }),
-    ).rejects.toThrow(DeploymentLockError);
+    ).rejects.toThrow(/Artifact ZIP SHA-256 mismatch/);
   });
 
-  it('enforces lock and stale-plan rejection even on NO_OP (0-service) releases', async () => {
+  it('detects live-alias vs persisted-state drift before updating any code', async () => {
     const lambda = new InMemoryLambdaAdapter();
     const store = new InMemoryStateStoreAdapter();
     const manager = new ReleaseManager(lambda, store);
 
     await manager.initializeBaselineRelease({
       environment: 'dev',
-      baselineCommit: 'commit-newer-v2',
+      baselineCommit: SHA_V1,
+    });
+
+    // External manual mutation moves text-service:live out from under persisted state
+    await lambda.updateAlias('leandeploy-text-service', 'live', '99');
+
+    await expect(
+      manager.executeRelease({
+        environment: 'dev',
+        manifest: trustedSharedManifest,
+        repoRoot,
+      }),
+    ).rejects.toThrow(ReleaseStateMismatchError);
+  });
+
+  it('refuses automatic takeover of expired locks and supports conservative manual unlock', async () => {
+    const lambda = new InMemoryLambdaAdapter();
+    const store = new InMemoryStateStoreAdapter();
+    const manager = new ReleaseManager(lambda, store);
+
+    await manager.initializeBaselineRelease({
+      environment: 'dev',
+      baselineCommit: SHA_V1,
+    });
+
+    // Write an ALREADY-EXPIRED lock (ttlMs = -1000); automatic takeover must still refuse!
+    await acquireDeploymentLock(store, 'dev', 'stalled-release-99', -1_000);
+
+    await expect(
+      manager.executeRelease({
+        environment: 'dev',
+        manifest: trustedSharedManifest,
+        repoRoot,
+      }),
+    ).rejects.toThrow(DeploymentLockError);
+
+    // Manual unlock requires confirmInactive=true and matching releaseId
+    await expect(
+      manualClearDeploymentLock({
+        store,
+        environment: 'dev',
+        expectedReleaseId: 'stalled-release-99',
+        confirmInactive: false,
+      }),
+    ).rejects.toThrow(DeploymentLockError);
+
+    const cleared = await manualClearDeploymentLock({
+      store,
+      environment: 'dev',
+      expectedReleaseId: 'stalled-release-99',
+      confirmInactive: true,
+    });
+    expect(cleared).toBe(true);
+    expect(await store.getJson(getLockObjectKey('dev'))).toBeNull();
+  });
+
+  it('handles S3 state-commit failure and rollback failure without falsely reporting ROLLED_BACK', async () => {
+    const lambda = new InMemoryLambdaAdapter();
+    const innerStore = new InMemoryStateStoreAdapter();
+    let failStateSave = false;
+    const flakyStore = {
+      getJson: innerStore.getJson.bind(innerStore),
+      putJsonIfAbsent: innerStore.putJsonIfAbsent.bind(innerStore),
+      deleteObject: innerStore.deleteObject.bind(innerStore),
+      putArtifactBuffer: innerStore.putArtifactBuffer.bind(innerStore),
+      async putJson(key: string, value: unknown): Promise<void> {
+        if (failStateSave && key.endsWith('current-state.json')) {
+          throw new Error('Simulated S3 PutObject failure during state commit');
+        }
+        await innerStore.putJson(key, value);
+      },
+    };
+
+    const manager = new ReleaseManager(lambda, flakyStore);
+    await manager.initializeBaselineRelease({
+      environment: 'dev',
+      baselineCommit: SHA_V1,
+    });
+
+    failStateSave = true;
+    await expect(
+      manager.executeRelease({
+        releaseId: 'rel-state-fail',
+        environment: 'dev',
+        manifest: trustedSharedManifest,
+        repoRoot,
+      }),
+    ).rejects.toThrow(StateCommitError);
+
+    const stateFailJournal = await loadRecoveryJournal(innerStore, 'dev', 'rel-state-fail');
+    expect(stateFailJournal?.status).toBe('STATE_COMMIT_FAILED');
+
+    // Now test rollback failure recording RECOVERY_FAILED instead of ROLLED_BACK
+    failStateSave = false;
+    const lambda2 = new InMemoryLambdaAdapter();
+    const store2 = new InMemoryStateStoreAdapter();
+    const manager2 = new ReleaseManager(lambda2, store2);
+    await manager2.initializeBaselineRelease({
+      environment: 'dev',
+      baselineCommit: SHA_V1,
+    });
+
+    lambda2.failLiveVerifyFor.add('leandeploy-utility-service:2');
+    lambda2.failAliasUpdateFor.add('leandeploy-text-service:1');
+
+    await expect(
+      manager2.executeRelease({
+        releaseId: 'rel-rb-fail',
+        environment: 'dev',
+        manifest: trustedSharedManifest,
+        repoRoot,
+      }),
+    ).rejects.toThrow(/Simulated alias promotion failure/);
+
+    const rbFailJournal = await loadRecoveryJournal(store2, 'dev', 'rel-rb-fail');
+    expect(rbFailJournal?.status).toBe('RECOVERY_FAILED');
+  });
+
+  it('rejects stale plans including on NO_OP releases', async () => {
+    const lambda = new InMemoryLambdaAdapter();
+    const store = new InMemoryStateStoreAdapter();
+    const manager = new ReleaseManager(lambda, store);
+
+    await manager.initializeBaselineRelease({
+      environment: 'dev',
+      baselineCommit: SHA_V2,
     });
 
     const noOpManifest: BuildManifest = {
-      ...sharedManifest,
-      gitCommit: 'commit-docs-v3',
-      services: sharedManifest.services.map((s) => ({ ...s, status: 'skipped' })),
+      ...trustedSharedManifest,
+      gitCommit: SHA_V3,
+      plan: trustedSharedManifest.plan
+        ? {
+            ...trustedSharedManifest.plan,
+            baseCommit: SHA_V1,
+            targetCommit: SHA_V3,
+            summary: {
+              selectedCount: 0,
+              skippedCount: 3,
+              selectedServiceNames: [],
+              skippedServiceNames: ['image-service', 'text-service', 'utility-service'],
+            },
+          }
+        : undefined,
+      services: trustedSharedManifest.services.map((s) => ({ ...s, status: 'skipped' })),
       actualMeasurements: {
-        ...sharedManifest.actualMeasurements,
+        ...trustedSharedManifest.actualMeasurements,
         servicesBuiltCount: 0,
         servicesReusedCount: 0,
         servicesSkippedCount: 3,
@@ -262,7 +444,6 @@ describe('engine/release ReleaseManager', () => {
         environment: 'dev',
         manifest: noOpManifest,
         repoRoot,
-        expectedBaseCommit: 'commit-older-v1',
       }),
     ).rejects.toThrow(StaleDeploymentPlanError);
   });

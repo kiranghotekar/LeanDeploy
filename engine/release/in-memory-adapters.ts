@@ -239,4 +239,9 @@ export class InMemoryStateStoreAdapter implements S3StateStoreAdapter {
   public async putArtifactBuffer(key: string, data: Buffer): Promise<void> {
     this.binaryArtifacts.set(key, Buffer.from(data));
   }
+
+  public async downloadArtifactBuffer(key: string): Promise<Buffer | null> {
+    const buf = this.binaryArtifacts.get(key);
+    return buf ? Buffer.from(buf) : null;
+  }
 }

@@ -1,4 +1,4 @@
-import type { BuildManifest, ServiceName } from '../types';
+import type { BuildManifest, BuildMode, ServiceName } from '../types';
 
 export interface LambdaAliasInfo {
   readonly aliasName: string;
@@ -69,6 +69,7 @@ export type RecoveryJournalStatus =
   | 'PROMOTING'
   | 'POST_PROMOTION_VERIFIED'
   | 'COMMITTED'
+  | 'STATE_COMMIT_FAILED'
   | 'ABORTED_PRE_PROMOTION'
   | 'ROLLING_BACK'
   | 'ROLLED_BACK'
@@ -111,6 +112,7 @@ export interface S3StateStoreAdapter {
   putJsonIfAbsent(key: string, value: unknown): Promise<boolean>;
   deleteObject(key: string): Promise<void>;
   putArtifactBuffer?(key: string, data: Buffer): Promise<void>;
+  downloadArtifactBuffer?(key: string): Promise<Buffer | null>;
 }
 
 export interface ReleaseExecutionOptions {
@@ -121,6 +123,11 @@ export interface ReleaseExecutionOptions {
   readonly repoRoot: string;
   readonly uploadArtifactsToS3?: boolean;
   readonly expectedBaseCommit?: string | null;
+  /**
+   * Explicitly permits simulated/override provenance (for unit tests and local demos only).
+   * Must remain false for real AWS releases.
+   */
+  readonly allowSimulatedProvenance?: boolean;
   readonly postPromotionHook?: (
     promotedServices: readonly ServiceName[],
   ) => Promise<void>;
@@ -135,4 +142,24 @@ export interface ReleaseExecutionResult {
   readonly failureReason?: string;
   readonly state: DeploymentState;
   readonly journal?: RecoveryJournal;
+}
+
+export interface CodeBuildStartOptions {
+  readonly projectName: string;
+  readonly mode: BuildMode;
+  readonly sourceZipSha256?: string;
+}
+
+export interface CodeBuildBuildResult {
+  readonly buildId: string;
+  readonly buildStatus: 'SUCCEEDED' | 'FAILED' | 'FAULT' | 'STOPPED' | 'TIMED_OUT' | 'IN_PROGRESS';
+  readonly durationMs: number;
+  readonly artifactBucketName?: string;
+  readonly artifactKeyPrefix?: string;
+  readonly logsDeepLink?: string;
+}
+
+export interface CodeBuildClientAdapter {
+  startBuild(options: CodeBuildStartOptions): Promise<{ readonly buildId: string }>;
+  getBuild(buildId: string): Promise<CodeBuildBuildResult>;
 }

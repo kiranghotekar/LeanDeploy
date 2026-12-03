@@ -27,7 +27,7 @@ Verify `build-artifacts/showcase.html` and `build-artifacts/benchmarks/benchmark
 - Show [infra/lib/leandeploy-stack.ts](../infra/lib/leandeploy-stack.ts) and [infra/lib/leandeploy-pipeline-stack.ts](../infra/lib/leandeploy-pipeline-stack.ts), noting the CDK vs Release Manager ownership boundary.
 
 ### Segment 2 (1:00 – 2:30) — Dependency Intelligence Engine Live Demo
-Run the planner live across three contrasting scenarios:
+Run the planner live across three contrasting scenarios (note: `--files` flags run in local `simulated-override` mode; real AWS CodeBuild and `release-apply` runs enforce Git-derived provenance anchored to the live baseline commit, originally `3f957fffb75af636dc777e6882186263dac0f55b`):
 
 ```bash
 # 1. Shared module change -> selects text-service and utility-service, skips image-service
@@ -63,20 +63,20 @@ Highlight the measured 5-scenario benchmark totals:
 - **LeanDeploy Intelligent:** `7` service builds (`8` skipped), `224.55 ms`, `17,385` ZIP bytes, `$0.021320` modeled AWS cost (**32.11%** modeled savings vs conventional, **53.5%** ZIP reduction).
 
 ### Segment 4 (4:00 – 5:30) — Automated Failure Recovery Demonstration
-Run the simulated end-to-end release + rollback CLI and recovery test suite live:
+Run the simulated end-to-end release + rollback CLI (`--files` / in-memory simulation only, not live AWS mutations) and recovery test suite live:
 
 ```bash
-npx tsx engine/cli.ts release-simulate
+npm run release:simulate
 npx vitest run tests/engine/release-manager.test.ts
 ```
 
-Walk through the 6 verified scenarios:
-1. Initial baseline discovery & `v1 -> live` initialization.
-2. Selective promotion (`v2`) of only impacted services (`text-service` + `utility-service`).
+Walk through the verified scenarios:
+1. Initial baseline discovery & immutable version -> `live` alias initialization (`3f957ff` baseline on AWS).
+2. Selective promotion of only impacted services (`text-service` + `utility-service`).
 3. Pre-promotion smoke test failure (`ABORTED_PRE_PROMOTION` — `live` alias untouched).
-4. Partial promotion failure -> automatic compensating rollback of promoted aliases to `v1`.
-5. Post-promotion health check failure -> automatic rollback of all promoted services (`ROLLED_BACK` in ~5 ms in simulation) with `lastSuccessfulCommit` preserved.
-6. Interrupted release recovery from S3 recovery journal + stale-plan rejection + S3 lock serialization.
+4. Partial promotion failure -> automatic compensating rollback of promoted aliases.
+5. Post-promotion health check failure -> automatic rollback of all promoted services (`ROLLED_BACK` in local in-memory simulation) with `lastSuccessfulCommit` preserved.
+6. Explicit conservative failure states & controls: `STATE_COMMIT_FAILED` (live aliases promoted but final S3 state write failed), `RECOVERY_FAILED` (rollback alias verification failed), rejected `simulated-override` provenance/drift checks, plus `release-recover` and manual `release:unlock` for stale/interrupted locks.
 
 ### Segment 5 (5:30 – 6:30) — Live AWS Cloud Verification (Optional / Approval-Gated)
 Using the existing deployed functions in `ap-south-1` (`--profile leandeploy`), demonstrate real cloud execution (zero mutation):
@@ -98,8 +98,9 @@ aws lambda invoke --function-name leandeploy-utility-service \
 type build-artifacts/cloud-utility-out.json
 ```
 
-If release aliases have been initialized under human approval, also run:
+If `LeanDeployPipelineStack` is deployed and `live` aliases are initialized under human approval, demonstrate end-to-end cloud build orchestration (`cloud:run` packages clean Git source with `.leandeploy/source-metadata.json`, runs CodeBuild, and stops cleanly for approval unless `--apply-release` is passed):
 
 ```bash
 npx tsx engine/cli.ts release-discover --profile leandeploy --region ap-south-1
+npm run cloud:run -- --bucket leandeploystack-artifactsbucket2aac5544-uzrwsszcsqbb
 ```

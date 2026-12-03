@@ -15,6 +15,33 @@ export interface WorkspaceNode {
 
 export type BaselineStatus = 'valid' | 'missing' | 'invalid' | 'divergent';
 
+export interface SourceMetadata {
+  readonly schemaVersion: '1.0';
+  readonly generatedAt: string;
+  readonly targetCommit: string;
+  readonly baseCommit: string | null;
+  readonly baselineStatus: BaselineStatus;
+  readonly changedFiles: readonly string[];
+  readonly fallbackToFullBuild: boolean;
+  readonly fallbackReason: string | null;
+  readonly sourceArchiveSha256: string;
+  readonly fileCount: number;
+  readonly gitCleanVerified: boolean;
+}
+
+export type BuildProvenanceSourceType =
+  | 'git-local'
+  | 'trusted-source-metadata'
+  | 'simulated-override';
+
+export interface BuildProvenance {
+  readonly sourceType: BuildProvenanceSourceType;
+  readonly targetCommit: string;
+  readonly baseCommit: string | null;
+  readonly sourceArchiveSha256?: string;
+  readonly gitCleanVerified: boolean;
+}
+
 export interface GitDiffAnalysis {
   readonly status: BaselineStatus;
   readonly baseCommit: string | null;
@@ -104,6 +131,7 @@ export interface BuildManifest {
   readonly gitCommit: string;
   readonly buildMode: BuildMode;
   readonly checksExecuted: boolean;
+  readonly provenance: BuildProvenance;
   readonly plan?: DeploymentPlan;
   readonly services: readonly ServiceBuildResult[];
   readonly actualMeasurements: ActualBuildMeasurements;

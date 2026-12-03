@@ -37,6 +37,33 @@ export class StaleDeploymentPlanError extends Error {
   }
 }
 
+export class ReleaseValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ReleaseValidationError';
+  }
+}
+
+export class ReleaseStateMismatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ReleaseStateMismatchError';
+  }
+}
+
+export class StateCommitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StateCommitError';
+  }
+}
+
+/**
+ * Acquires a conservative serialized deployment lock in S3 using conditional PutObject
+ * (`IfNoneMatch: "*"`). Never automatically takes over an existing lock (even if expired)
+ * while an earlier process might still be active; requires explicit manual verification and
+ * `manualClearDeploymentLock` if a prior runner crashed.
+ */
 export async function acquireDeploymentLock(
   store: S3StateStoreAdapter,
   environment: string,
@@ -58,21 +85,51 @@ export async function acquireDeploymentLock(
   }
 
   const existing = await store.getJson<DeploymentLock>(lockKey);
-  if (existing && Date.parse(existing.expiresAt) > Date.now()) {
+  if (existing) {
+    const expiredNote =
+      Date.parse(existing.expiresAt) <= Date.now()
+        ? ' (TTL elapsed, but automatic takeover is disabled for safety)'
+        : '';
     throw new DeploymentLockError(
-      `Deployment lock already held for environment "${environment}" by release "${existing.releaseId}" until ${existing.expiresAt}.`,
+      `Deployment lock already held for environment "${environment}" by release "${existing.releaseId}" (holder=${existing.holder}, acquired=${existing.acquiredAt}, expires=${existing.expiresAt})${expiredNote}. Verify no deployment process is running, recover any incomplete journal, then run release-unlock manually.`,
     );
   }
 
-  // Expired lease lock: reclaim cleanly and serialize.
-  await store.deleteObject(lockKey);
-  const reclaimed = await store.putJsonIfAbsent(lockKey, lock);
-  if (!reclaimed) {
+  throw new DeploymentLockError(
+    `Concurrent deployment lock contention detected for environment "${environment}".`,
+  );
+}
+
+/**
+ * Manually clears a stale/orphaned deployment lock after verifying no process is active
+ * and any interrupted recovery journal has been reconciled.
+ */
+export async function manualClearDeploymentLock(options: {
+  readonly store: S3StateStoreAdapter;
+  readonly environment: string;
+  readonly expectedReleaseId: string;
+  readonly confirmInactive: boolean;
+}): Promise<boolean> {
+  if (!options.confirmInactive) {
     throw new DeploymentLockError(
-      `Concurrent deployment acquired lock for environment "${environment}" during stale lock cleanup.`,
+      'Refusing to clear deployment lock without explicit confirmInactive=true confirmation.',
     );
   }
-  return lock;
+
+  const lockKey = getLockObjectKey(options.environment);
+  const existing = await options.store.getJson<DeploymentLock>(lockKey);
+  if (!existing) {
+    return false;
+  }
+
+  if (existing.releaseId !== options.expectedReleaseId) {
+    throw new DeploymentLockError(
+      `Lock releaseId mismatch: expected "${options.expectedReleaseId}", found "${existing.releaseId}".`,
+    );
+  }
+
+  await options.store.deleteObject(lockKey);
+  return true;
 }
 
 export async function releaseDeploymentLock(

@@ -14,7 +14,9 @@
     "pipeline:compare": "tsx engine/cli.ts compare",
     "pipeline:package-source": "tsx engine/cli.ts package-source",
     "benchmark": "tsx engine/cli.ts benchmark",
+    "cloud:run": "tsx engine/cli.ts cloud-pipeline-run",
     "release:simulate": "tsx engine/cli.ts release-simulate",
+    "release:unlock": "tsx engine/cli.ts release-unlock",
     "showcase": "tsx engine/cli.ts showcase",
     "showcase:serve": "tsx engine/cli.ts showcase --serve",
     "cdk": "cdk",
@@ -35,6 +37,7 @@
     "vitest": "^5.1.2"
   },
   "dependencies": {
+    "@aws-sdk/client-codebuild": "^3.1184.0",
     "@aws-sdk/client-lambda": "^3.1184.0",
     "@aws-sdk/client-s3": "^3.1184.0",
     "@aws-sdk/client-sts": "^3.1184.0",

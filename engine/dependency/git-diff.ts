@@ -134,3 +134,20 @@ export function getHeadCommitSha(repoRoot: string, gitRunner: GitCommandRunner =
     return 'unknown';
   }
 }
+
+export function isValidFullCommitSha(value: string | null | undefined): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value);
+}
+
+export function verifyCleanGitCheckout(
+  repoRoot: string,
+  gitRunner: GitCommandRunner = defaultGitRunner,
+): { readonly clean: boolean; readonly statusOutput: string; readonly headCommit: string } {
+  const headCommit = gitRunner.run(repoRoot, ['rev-parse', '--verify', 'HEAD^{commit}']);
+  const statusOutput = gitRunner.run(repoRoot, ['status', '--porcelain']);
+  return {
+    clean: statusOutput.length === 0,
+    statusOutput,
+    headCommit,
+  };
+}

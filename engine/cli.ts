@@ -4,9 +4,15 @@ import { runBenchmarkSuite } from '../benchmarks/run-benchmark';
 import { createDeploymentPlan } from './dependency/planner';
 import { compareBuilds, runBuildPipeline } from './pipeline/builder';
 import { packageRepositorySourceZip } from './pipeline/packager';
-import { AwsLambdaAdapter, AwsS3StateStoreAdapter } from './release/aws-clients';
+import {
+  AwsCodeBuildAdapter,
+  AwsLambdaAdapter,
+  AwsS3StateStoreAdapter,
+} from './release/aws-clients';
+import { runCloudPipelineWorkflow } from './release/cloud-orchestrator';
 import { InMemoryLambdaAdapter, InMemoryStateStoreAdapter } from './release/in-memory-adapters';
 import { ReleaseManager } from './release/release-manager';
+import { manualClearDeploymentLock } from './release/state-store';
 import { generateAndServeShowcase } from './showcase/report';
 import type { BuildManifest } from './types';
 
@@ -62,6 +68,7 @@ async function main(): Promise<void> {
         baseCommit: getStringFlag(flags, 'base') ?? null,
         targetCommit: getStringFlag(flags, 'head'),
         changedFilesOverride: getListFlag(flags, 'files'),
+        sourceMetadataPath: getStringFlag(flags, 'source-metadata'),
       });
       const out = getStringFlag(flags, 'out');
       if (out) {
@@ -86,6 +93,7 @@ async function main(): Promise<void> {
         baseCommit: getStringFlag(flags, 'base') ?? null,
         targetCommit: getStringFlag(flags, 'head'),
         changedFilesOverride: getListFlag(flags, 'files'),
+        sourceMetadataPath: getStringFlag(flags, 'source-metadata'),
       });
       console.log(JSON.stringify(manifest, null, 2));
       break;
@@ -111,9 +119,13 @@ async function main(): Promise<void> {
       const outPath =
         getStringFlag(flags, 'out') ??
         path.join(repoRoot, 'build-artifacts', 'source', 'leandeploy-source.zip');
+      const metadataOut = getStringFlag(flags, 'metadata-out');
       const result = await packageRepositorySourceZip({
         repoRoot,
         outputZipPath: path.resolve(repoRoot, outPath),
+        metadataOutputPath: metadataOut ? path.resolve(repoRoot, metadataOut) : undefined,
+        baseCommit: getStringFlag(flags, 'base') ?? null,
+        allowDirty: flags.get('allow-dirty') === true,
       });
       console.log(JSON.stringify(result, null, 2));
       break;
@@ -163,7 +175,7 @@ async function main(): Promise<void> {
         'leandeploystack-artifactsbucket2aac5544-uzrwsszcsqbb';
       const commit = getStringFlag(flags, 'commit');
       if (!commit) {
-        throw new Error('Missing --commit <sha> for release-init-baseline.');
+        throw new Error('Missing --commit <40-char-sha> for release-init-baseline.');
       }
       const lambda = new AwsLambdaAdapter({ profile, region });
       const store = new AwsS3StateStoreAdapter(bucket, { profile, region });
@@ -196,6 +208,7 @@ async function main(): Promise<void> {
         manifest,
         repoRoot,
         uploadArtifactsToS3: flags.get('no-upload') !== true,
+        allowSimulatedProvenance: false,
       });
       console.log(JSON.stringify(result, null, 2));
       break;
@@ -222,14 +235,69 @@ async function main(): Promise<void> {
       break;
     }
 
+    case 'release-unlock': {
+      const profile = getStringFlag(flags, 'profile') ?? 'leandeploy';
+      const region = getStringFlag(flags, 'region') ?? 'ap-south-1';
+      const bucket =
+        getStringFlag(flags, 'bucket') ??
+        'leandeploystack-artifactsbucket2aac5544-uzrwsszcsqbb';
+      const releaseId = getStringFlag(flags, 'release-id');
+      const confirmInactive = flags.get('confirm-inactive') === true;
+      if (!releaseId) {
+        throw new Error('Missing --release-id <id> for release-unlock.');
+      }
+      const store = new AwsS3StateStoreAdapter(bucket, { profile, region });
+      const cleared = await manualClearDeploymentLock({
+        store,
+        environment: getStringFlag(flags, 'env') ?? 'dev',
+        expectedReleaseId: releaseId,
+        confirmInactive,
+      });
+      console.log(JSON.stringify({ cleared, releaseId }, null, 2));
+      break;
+    }
+
+    case 'cloud-pipeline-run': {
+      const profile = getStringFlag(flags, 'profile') ?? 'leandeploy';
+      const region = getStringFlag(flags, 'region') ?? 'ap-south-1';
+      const bucket =
+        getStringFlag(flags, 'bucket') ??
+        'leandeploystack-artifactsbucket2aac5544-uzrwsszcsqbb';
+      const modeArg = getStringFlag(flags, 'mode') ?? 'intelligent';
+      if (modeArg !== 'baseline' && modeArg !== 'intelligent') {
+        throw new Error('cloud-pipeline-run --mode must be "baseline" or "intelligent".');
+      }
+      const codebuild = new AwsCodeBuildAdapter({ profile, region });
+      const store = new AwsS3StateStoreAdapter(bucket, { profile, region });
+      const lambda = new AwsLambdaAdapter({ profile, region });
+
+      const result = await runCloudPipelineWorkflow({
+        repoRoot,
+        environment: getStringFlag(flags, 'env') ?? 'dev',
+        mode: modeArg,
+        projectName: getStringFlag(flags, 'project') ?? 'leandeploy-ci-pipeline',
+        baseCommitOverride: getStringFlag(flags, 'base'),
+        allowDirty: flags.get('allow-dirty') === true,
+        applyRelease: flags.get('apply-release') === true,
+        codebuild,
+        store,
+        lambda,
+      });
+      console.log(JSON.stringify(result, null, 2));
+      break;
+    }
+
     case 'release-simulate': {
+      const simCommitV1 = '1111111111111111111111111111111111111111';
+      const simCommitV2 = '2222222222222222222222222222222222222222';
+      const simCommitV3 = '3333333333333333333333333333333333333333';
       const lambda = new InMemoryLambdaAdapter();
       const store = new InMemoryStateStoreAdapter();
       const manager = new ReleaseManager(lambda, store);
 
       const baselineState = await manager.initializeBaselineRelease({
         environment: 'sim',
-        baselineCommit: 'sim-baseline-v1',
+        baselineCommit: simCommitV1,
       });
 
       const sharedManifest = await runBuildPipeline({
@@ -239,22 +307,25 @@ async function main(): Promise<void> {
         reuseCache: false,
         runChecks: false,
         changedFilesOverride: ['packages/shared/text.ts'],
-        targetCommit: 'sim-shared-v2',
+        baseCommit: simCommitV1,
+        targetCommit: simCommitV2,
       });
 
       const successResult = await manager.executeRelease({
         environment: 'sim',
         manifest: sharedManifest,
         repoRoot,
-        expectedBaseCommit: 'sim-baseline-v1',
+        expectedBaseCommit: simCommitV1,
+        allowSimulatedProvenance: true,
       });
 
       lambda.failLiveVerifyFor.add('leandeploy-utility-service:3');
       const failureResult = await manager.executeRelease({
         environment: 'sim',
-        manifest: { ...sharedManifest, gitCommit: 'sim-bad-v3' },
+        manifest: { ...sharedManifest, gitCommit: simCommitV3 },
         repoRoot,
-        expectedBaseCommit: 'sim-shared-v2',
+        expectedBaseCommit: simCommitV2,
+        allowSimulatedProvenance: true,
       });
 
       console.log(
@@ -304,17 +375,19 @@ async function main(): Promise<void> {
       console.log(
         [
           'LeanDeploy CLI commands:',
-          '  plan [--base <sha>] [--head <sha>] [--files a,b] [--out path]',
-          '  build --mode baseline|intelligent|path-based [--skip-checks] [--files a,b]',
+          '  plan [--base <sha>] [--head <sha>] [--files a,b] [--source-metadata path] [--out path]',
+          '  build --mode baseline|intelligent|path-based [--skip-checks] [--files a,b] [--source-metadata path]',
           '  compare [--files a,b]',
-          '  package-source [--out path]',
+          '  package-source [--base <sha>] [--allow-dirty] [--out path] [--metadata-out path]',
           '  benchmark [--out path]',
           '  showcase [--files a,b] [--serve]',
           '  release-simulate',
+          '  cloud-pipeline-run --mode baseline|intelligent [--base <sha>] [--apply-release] [--profile leandeploy]',
           '  release-discover [--profile leandeploy] [--region ap-south-1]',
-          '  release-init-baseline --commit <sha> [--profile leandeploy]',
+          '  release-init-baseline --commit <40-char-sha> [--profile leandeploy]',
           '  release-apply [--manifest path] [--profile leandeploy]',
           '  release-recover --release-id <id> [--env dev] [--profile leandeploy]',
+          '  release-unlock --release-id <id> --confirm-inactive [--env dev] [--profile leandeploy]',
         ].join('\n'),
       );
       break;

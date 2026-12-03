@@ -1,12 +1,12 @@
 # Automated Failure Recovery & Ownership Boundary
 
-## Non-Atomicity of Multi-Function Lambda Alias Updates
+## Scope & Limitations (MVP)
 
-**Important Architectural Reality:** AWS Lambda provides atomic alias updates *within a single function*, **not across multiple Lambda functions**. There is no built-in distributed transaction across `leandeploy-image-service`, `leandeploy-text-service`, and `leandeploy-utility-service`.
+**Important Architectural Reality:** AWS Lambda provides atomic alias updates *within a single function*, **not across multiple Lambda functions**. LeanDeploy does **not** claim production-grade distributed transactional atomicity across functions.
 
-If `text-service:live` updates from `v2 -> v3` and `utility-service:live` fails during promotion or post-promotion health verification, AWS leaves `text-service:live` on `v3` unless an external orchestrator compensates.
+If `text-service:live` updates from `v1 -> v2` and `utility-service:live` fails during promotion or post-promotion verification, AWS leaves `text-service:live` on `v2` until compensating rollback executes.
 
-LeanDeploy solves this using a **S3-backed Release Saga + Recovery Journal** (`engine/release/release-manager.ts`).
+LeanDeploy mitigates this for the MVP using an **S3-backed Release Saga + Recovery Journal** (`engine/release/release-manager.ts`) with conservative manual lock recovery.
 
 ## Release & Compensating Rollback Sequence
 
@@ -18,61 +18,55 @@ sequenceDiagram
     participant L1 as text-service (Lambda)
     participant L2 as utility-service (Lambda)
 
-    RM->>S3: PutObject lock.json (IfNoneMatch: *)
-    RM->>S3: Read current-state.json & reject stale plans
-    RM->>S3: Save recovery-journal (STARTED, prevLive=v2)
+    RM->>RM: Validate provenance, 40-char SHAs, & ZIP SHA-256 hashes
+    RM->>S3: PutObject lock.json (IfNoneMatch: *, manual recovery only)
+    RM->>S3: Read current-state.json & reject missing/stale plans
+    RM->>L1: GetAlias :live (verify matches persisted liveVersion)
+    RM->>L2: GetAlias :live (verify matches persisted liveVersion)
+    RM->>S3: Save recovery-journal (STARTED, prevLive=v1)
 
-    RM->>L1: UpdateFunctionCode + PublishVersion (v3)
-    RM->>L2: UpdateFunctionCode + PublishVersion (v3)
+    RM->>L1: UpdateFunctionCode + PublishVersion (v2)
+    RM->>L2: UpdateFunctionCode + PublishVersion (v2)
     RM->>S3: Update recovery-journal (CANDIDATES_PUBLISHED)
 
-    RM->>L1: Invoke :3 (Smoke Test)
-    RM->>L2: Invoke :3 (Smoke Test)
-    Note over RM,L2: If any candidate smoke test fails, abort BEFORE touching :live aliases
+    RM->>L1: Invoke :2 (Smoke Test)
+    RM->>L2: Invoke :2 (Smoke Test)
+    Note over RM,L2: If candidate smoke test fails, abort BEFORE touching :live aliases
 
-    RM->>L1: UpdateAlias live -> v3
+    RM->>L1: UpdateAlias live -> v2
     RM->>S3: Checkpoint recovery-journal (text-service promoted=true)
-    RM->>L2: UpdateAlias live -> v3
+    RM->>L2: UpdateAlias live -> v2
     RM->>S3: Checkpoint recovery-journal (utility-service promoted=true)
 
     RM->>L2: Invoke :live (Post-Promotion Health Check)
     L2-->>RM: Failure / FunctionError!
 
     RM->>S3: Update recovery-journal (ROLLING_BACK)
-    RM->>L2: UpdateAlias live -> v2 (Compensating Rollback)
-    RM->>L1: UpdateAlias live -> v2 (Compensating Rollback)
-    RM->>S3: Update recovery-journal (ROLLED_BACK, baseline preserved at v2)
+    RM->>L2: UpdateAlias live -> v1 + verify GetAlias == v1
+    RM->>L1: UpdateAlias live -> v1 + verify GetAlias == v1
+    RM->>S3: Update recovery-journal (ROLLED_BACK, baseline preserved at v1)
     RM->>S3: Delete lock.json
 ```
 
-## Recovery Guarantees
+## Recovery & Safety Guarantees
 
-1. **Serialized Execution via S3 Conditional Lease Lock:** `acquireDeploymentLock` writes `state/deployments/<env>/lock.json` using `PutObjectCommand` with `IfNoneMatch: '*'`. Concurrent releases fail immediately (`DeploymentLockError`), preventing race conditions. Expired locks are safely reclaimed after TTL expiry.
-2. **Stale-Plan Rejection:** Before touching any Lambda function, `ReleaseManager` checks `plan.baseCommit === currentState.lastSuccessfulCommit`. Stale plans throw `StaleDeploymentPlanError`.
-3. **Pre-Promotion Smoke Isolation:** Candidate code is uploaded to `$LATEST`, published as an immutable numbered version, and smoke-tested via qualified invocation (`<function>:<candidateVersion>`) **before** any `live` alias moves. Failures here result in `ABORTED_PRE_PROMOTION` with zero user-facing impact.
-4. **Sequential Alias Checkpointing & Compensating Rollback:** Every `live` alias transition records `previousLiveVersion` and `promoted: true` in `state/deployments/<env>/recovery-journal/<releaseId>.json`. Any failure during partial promotion or post-promotion verification reverses all promoted aliases back to `previousLiveVersion`.
-5. **Interrupted Release Recovery:** If the release runner process crashes mid-promotion, `recoverInterruptedRelease(env, releaseId)` (or CLI `npx tsx engine/cli.ts release-recover --release-id <id> --env dev --profile leandeploy --region ap-south-1`) reads the persisted journal and restores all `promoted: true` services to `previousLiveVersion`.
-6. **Baseline Protection:** `lastSuccessfulCommit` in `current-state.json` is updated **only** in the final `COMMITTED` phase. Failed or rolled-back releases never advance the deployment baseline.
+1. **Conservative Manual Lock Protection:** `acquireDeploymentLock` writes `state/deployments/<env>/lock.json` via S3 conditional `PutObject` (`IfNoneMatch: "*"`). Even if a lock's TTL has elapsed, LeanDeploy **never** automatically overwrites or steals an existing lock while another deployment process might still be active. Operators recover any incomplete journal and run `npm run release:unlock -- --release-id <id> --confirm-inactive` after confirming no process is active.
+2. **Pre-Flight Provenance & Integrity Guards:** Real AWS releases reject simulated `--files` overrides, `'unknown'`/`'simulated-baseline'` commits, missing initial baselines, function name mismatches, plan contradictions, and any ZIP whose SHA-256 differs from the CodeBuild manifest before mutating any AWS resource.
+3. **Live-Alias State Drift Verification:** Before updating `$LATEST`, `ReleaseManager` validates that every selected service's actual AWS `:live` alias target matches `current-state.json`. Drift aborts immediately (`ReleaseStateMismatchError`).
+4. **Pre-Promotion Smoke Isolation:** Candidate versions (`<fn>:<candidateVersion>`) are smoke-tested before any `:live` alias moves (`ABORTED_PRE_PROMOTION`).
+5. **Verified Compensating Rollback:** During rollback, every promoted service is reverted to `previousLiveVersion` and verified via `GetAlias`. If rollback fails or cannot be verified, the journal records `RECOVERY_FAILED` and throws rather than falsely claiming `ROLLED_BACK`.
+6. **State-Commit Failure Handling:** If live aliases promote and pass post-promotion verification but persisting `current-state.json` fails, the journal records `STATE_COMMIT_FAILED` and throws `StateCommitError` rather than falsely claiming `ROLLED_BACK` or `COMMITTED`.
+7. **Interrupted Release Recovery:** Reconcile crashed mid-promotion runs with:
 
-## Measured Recovery Benchmark
+   ```powershell
+   npx tsx engine/cli.ts release-recover --release-id <RELEASE_ID> --env dev --profile leandeploy --region ap-south-1
+   ```
 
-From `benchmarks/run-benchmark.ts` (simulated post-promotion verification failure on `utility-service:v3` after `text-service:v3` promoted):
-- **Successful Selective Release (`commit-shared-v2`):** `COMMITTED` in `4.41 ms` (`text-service` and `utility-service` promoted to `v2`; `image-service` untouched at `v1`).
-- **Failed Release Compensating Rollback (`commit-bad-v3`):** `ROLLED_BACK` in `5.24 ms`.
-- **Restored Live Versions:** `image-service=1`, `text-service=2`, `utility-service=2`.
-- **Baseline Commit Preserved:** `commit-shared-v2`.
-
-## CDK vs Release Manager Ownership Boundary
+## CDK vs. Release Manager Ownership Boundary
 
 | Resource / Attribute | Owner | Rationale |
 | :--- | :--- | :--- |
-| Lambda Function Shell (`MemorySize`, `Timeout`, `Runtime`, `Role`, `LogGroup`) | **AWS CDK** (`LeanDeployStack`) | Declarative infrastructure baseline |
-| S3 Bucket (`ArtifactsBucket`), Encryption, SSL Policy, Lifecycle Rules | **AWS CDK** (`LeanDeployStack`) | Persistent shared infrastructure |
-| CodeBuild CI Project & IAM Role | **AWS CDK** (`LeanDeployPipelineStack`) | Isolated CI stack (zero impact on workloads) |
-| Application `$LATEST` Code Updates (post-bootstrap) | **Release Manager** (`engine/release`) | Dependency-aware selective deployments |
-| Immutable `AWS::Lambda::Version` & `live` `AWS::Lambda::Alias` | **Release Manager** (`engine/release`) | Controlled promotion and automatic rollback |
-
-To prevent `cdk deploy LeanDeployStack` from overwriting SDK-managed Lambda code after releases begin:
-1. `LeanDeployStack` never defines `AWS::Lambda::Version` or `AWS::Lambda::Alias`.
-2. `LeanDeployPipelineStack` is isolated in its own CloudFormation stack so CI/CD infrastructure updates never touch `LeanDeployStack`.
-3. `LeanLambdaService` accepts an optional `pinnedCode` (`pinnedArtifacts` prop on `LeanDeployStack`), allowing infrastructure updates to pin CloudFormation's `Code` property to the active SDK release artifact in S3 rather than overwriting `$LATEST` with unpromoted local workspace code.
+| Lambda Shell (`MemorySize`, `Timeout`, `Runtime`, `Role`, `LogGroup`) | **AWS CDK** (`LeanDeployStack`) | Declarative infrastructure baseline |
+| S3 Bucket (`ArtifactsBucket`), Encryption, SSL, Lifecycle | **AWS CDK** (`LeanDeployStack`) | Persistent shared storage |
+| CodeBuild CI Project & Role (`leandeploy-ci-pipeline-role`) | **AWS CDK** (`LeanDeployPipelineStack`) | Isolated stack; never touches workloads |
+| Post-Bootstrap `$LATEST` Code, Published Versions, `:live` Aliases | **Release Manager** (`engine/release`) | Dependency-aware selective release & rollback |

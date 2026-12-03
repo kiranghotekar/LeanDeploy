@@ -5,11 +5,16 @@ import { performance } from 'node:perf_hooks';
 import * as esbuild from 'esbuild';
 import JSZip from 'jszip';
 import {
+  analyzeGitDiff,
+  type GitCommandRunner,
+  verifyCleanGitCheckout,
+} from '../dependency/git-diff';
+import {
   DependencyGraph,
   normalizePosixPath,
   SERVICE_FUNCTION_NAMES,
 } from '../dependency/graph';
-import type { ServiceName } from '../types';
+import type { ServiceName, SourceMetadata } from '../types';
 
 const DETERMINISTIC_ZIP_DATE = new Date('2026-01-01T00:00:00.000Z');
 
@@ -161,39 +166,25 @@ export async function bundleAndPackageService(args: {
   };
 }
 
-/**
- * Packages repository source files (excluding node_modules, dist, cdk.out, .git, secrets)
- * into a clean ZIP suitable for S3 upload to AWS CodeBuild.
- */
-export async function packageRepositorySourceZip(args: {
-  readonly repoRoot: string;
-  readonly outputZipPath: string;
-}): Promise<{ readonly zipPath: string; readonly zipSha256: string; readonly sizeBytes: number; readonly fileCount: number }> {
-  const zip = new JSZip();
-  const includedRoots = [
-    'infra',
-    'services',
-    'packages',
-    'engine',
-    'tests',
-    'benchmarks',
-    'docs',
-    'package.json',
-    'package-lock.json',
-    'tsconfig.json',
-    'vitest.config.mts',
-    'buildspec.yml',
-    'cdk.json',
-    'README.md',
-  ];
+const SOURCE_ARCHIVE_INCLUDED_ROOTS = [
+  'infra',
+  'services',
+  'packages',
+  'engine',
+  'tests',
+  'benchmarks',
+  'docs',
+  'package.json',
+  'package-lock.json',
+  'tsconfig.json',
+  'vitest.config.mts',
+  'buildspec.yml',
+  'cdk.json',
+  'README.md',
+] as const;
 
-  let fileCount = 0;
-
-  const addFile = (absPath: string, relPosix: string): void => {
-    const content = fs.readFileSync(absPath);
-    zip.file(relPosix, content, { date: DETERMINISTIC_ZIP_DATE });
-    fileCount += 1;
-  };
+function collectPackagedRepositoryFiles(repoRoot: string): string[] {
+  const collected: string[] = [];
 
   const walk = (absDir: string): void => {
     for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
@@ -203,6 +194,7 @@ export async function packageRepositorySourceZip(args: {
         entry.name === 'cdk.out' ||
         entry.name === '.git' ||
         entry.name === 'build-artifacts' ||
+        entry.name === '.leandeploy' ||
         entry.name.startsWith('.env')
       ) {
         continue;
@@ -211,23 +203,120 @@ export async function packageRepositorySourceZip(args: {
       if (entry.isDirectory()) {
         walk(fullPath);
       } else if (entry.isFile()) {
-        addFile(fullPath, normalizePosixPath(path.relative(args.repoRoot, fullPath)));
+        collected.push(normalizePosixPath(path.relative(repoRoot, fullPath)));
       }
     }
   };
 
-  for (const item of includedRoots) {
-    const full = path.join(args.repoRoot, item);
+  for (const item of SOURCE_ARCHIVE_INCLUDED_ROOTS) {
+    const full = path.join(repoRoot, item);
     if (!fs.existsSync(full)) {
       continue;
     }
     const stat = fs.statSync(full);
     if (stat.isFile()) {
-      addFile(full, normalizePosixPath(item));
+      collected.push(normalizePosixPath(item));
     } else if (stat.isDirectory()) {
       walk(full);
     }
   }
+
+  return Array.from(new Set(collected)).sort();
+}
+
+/**
+ * Computes a deterministic SHA-256 hash over the exact packaged repository file tree.
+ * Can be re-verified inside CodeBuild even after `npm ci` creates `node_modules/`.
+ */
+export function computePackagedSourceTreeSha256(repoRoot: string): {
+  readonly sourceTreeSha256: string;
+  readonly files: readonly string[];
+} {
+  const files = collectPackagedRepositoryFiles(repoRoot);
+  const hash = createHash('sha256');
+  for (const relPosix of files) {
+    hash.update(relPosix);
+    hash.update('\0');
+    hash.update(fs.readFileSync(path.join(repoRoot, relPosix)));
+    hash.update('\0');
+  }
+  return {
+    sourceTreeSha256: hash.digest('hex'),
+    files,
+  };
+}
+
+export function verifySourceMetadataTreeHash(
+  repoRoot: string,
+  metadata: SourceMetadata,
+): boolean {
+  const { sourceTreeSha256 } = computePackagedSourceTreeSha256(repoRoot);
+  return sourceTreeSha256 === metadata.sourceArchiveSha256;
+}
+
+export interface PackageSourceArchiveResult {
+  readonly zipPath: string;
+  readonly zipSha256: string;
+  readonly sizeBytes: number;
+  readonly fileCount: number;
+  readonly metadataPath: string;
+  readonly metadata: SourceMetadata;
+}
+
+/**
+ * Packages repository source files (excluding node_modules, dist, cdk.out, .git, secrets)
+ * together with trusted Git-derived provenance metadata (`.leandeploy/source-metadata.json`)
+ * into a clean ZIP suitable for S3 upload to AWS CodeBuild.
+ */
+export async function packageRepositorySourceZip(args: {
+  readonly repoRoot: string;
+  readonly outputZipPath: string;
+  readonly metadataOutputPath?: string;
+  readonly baseCommit?: string | null;
+  readonly allowDirty?: boolean;
+  readonly gitRunner?: GitCommandRunner;
+}): Promise<PackageSourceArchiveResult> {
+  const gitCheck = verifyCleanGitCheckout(args.repoRoot, args.gitRunner);
+  if (!gitCheck.clean && !args.allowDirty) {
+    throw new Error(
+      `Refusing to package CodeBuild source archive from a dirty Git working tree. Commit or stash changes first:\n${gitCheck.statusOutput}`,
+    );
+  }
+
+  const diff = analyzeGitDiff({
+    repoRoot: args.repoRoot,
+    baseCommit: args.baseCommit ?? null,
+    targetCommit: gitCheck.headCommit,
+    gitRunner: args.gitRunner,
+  });
+
+  const { sourceTreeSha256, files } = computePackagedSourceTreeSha256(args.repoRoot);
+
+  const metadata: SourceMetadata = {
+    schemaVersion: '1.0',
+    generatedAt: new Date().toISOString(),
+    targetCommit: gitCheck.headCommit,
+    baseCommit: diff.baseCommit,
+    baselineStatus: diff.status,
+    changedFiles: diff.changedFiles,
+    fallbackToFullBuild: diff.status !== 'valid',
+    fallbackReason: diff.fallbackReason,
+    sourceArchiveSha256: sourceTreeSha256,
+    fileCount: files.length,
+    gitCleanVerified: gitCheck.clean,
+  };
+
+  const zip = new JSZip();
+  for (const relPosix of files) {
+    const content = fs.readFileSync(path.join(args.repoRoot, relPosix));
+    zip.file(relPosix, content, { date: DETERMINISTIC_ZIP_DATE });
+  }
+
+  // Embed trusted source provenance inside the ZIP for CodeBuild consumption (no .git needed).
+  const serializedMetadata = JSON.stringify(metadata, null, 2);
+  zip.file('.leandeploy/source-metadata.json', serializedMetadata, {
+    date: DETERMINISTIC_ZIP_DATE,
+  });
 
   fs.mkdirSync(path.dirname(args.outputZipPath), { recursive: true });
   const zipBuffer = await zip.generateAsync({
@@ -237,10 +326,31 @@ export async function packageRepositorySourceZip(args: {
   });
   fs.writeFileSync(args.outputZipPath, zipBuffer);
 
+  const zipSha256 = sha256Buffer(zipBuffer);
+  const metadataOut =
+    args.metadataOutputPath ??
+    path.join(path.dirname(args.outputZipPath), 'source-metadata.json');
+  fs.mkdirSync(path.dirname(metadataOut), { recursive: true });
+  fs.writeFileSync(
+    metadataOut,
+    JSON.stringify(
+      {
+        ...metadata,
+        zipPath: normalizePosixPath(path.relative(args.repoRoot, args.outputZipPath)),
+        zipSha256,
+        zipSizeBytes: zipBuffer.byteLength,
+      },
+      null,
+      2,
+    ),
+  );
+
   return {
     zipPath: normalizePosixPath(path.relative(args.repoRoot, args.outputZipPath)),
-    zipSha256: sha256Buffer(zipBuffer),
+    zipSha256,
     sizeBytes: zipBuffer.byteLength,
-    fileCount,
+    fileCount: files.length,
+    metadataPath: normalizePosixPath(path.relative(args.repoRoot, metadataOut)),
+    metadata,
   };
 }

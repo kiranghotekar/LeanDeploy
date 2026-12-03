@@ -1,4 +1,9 @@
 import {
+  BatchGetBuildsCommand,
+  CodeBuildClient,
+  StartBuildCommand,
+} from '@aws-sdk/client-codebuild';
+import {
   CreateAliasCommand,
   GetAliasCommand,
   GetFunctionConfigurationCommand,
@@ -18,6 +23,9 @@ import {
 } from '@aws-sdk/client-s3';
 import { fromIni } from '@aws-sdk/credential-providers';
 import type {
+  CodeBuildBuildResult,
+  CodeBuildClientAdapter,
+  CodeBuildStartOptions,
   LambdaAliasInfo,
   LambdaClientAdapter,
   LambdaInvokeResult,
@@ -232,7 +240,7 @@ export class AwsLambdaAdapter implements LambdaClientAdapter {
 }
 
 /**
- * AWS SDK v3 S3 state and lock adapter using conditional PutObject (`IfNoneMatch: "*"`)
+ * AWS SDK v3 S3 state, artifact, and lock adapter using conditional PutObject (`IfNoneMatch: "*"`)
  * for serialized deployment locks and persistent deployment-state/recovery-journal JSON.
  */
 export class AwsS3StateStoreAdapter implements S3StateStoreAdapter {
@@ -319,5 +327,113 @@ export class AwsS3StateStoreAdapter implements S3StateStoreAdapter {
         ContentType: 'application/zip',
       }),
     );
+  }
+
+  public async downloadArtifactBuffer(key: string): Promise<Buffer | null> {
+    try {
+      const response = await this.client.send(
+        new GetObjectCommand({
+          Bucket: this.bucketName,
+          Key: key,
+        }),
+      );
+      if (!response.Body) {
+        return null;
+      }
+      const bytes = await response.Body.transformToByteArray();
+      return Buffer.from(bytes);
+    } catch (error) {
+      if (isAwsErrorName(error, ['NoSuchKey', 'NotFound'])) {
+        return null;
+      }
+      throw error;
+    }
+  }
+}
+
+/**
+ * AWS SDK v3 CodeBuild client wrapper for triggering builds and fetching S3 artifact locations.
+ */
+export class AwsCodeBuildAdapter implements CodeBuildClientAdapter {
+  private readonly client: CodeBuildClient;
+
+  constructor(config: AwsClientConfig = {}) {
+    const region = config.region ?? process.env.AWS_REGION ?? 'ap-south-1';
+    const profile = config.profile ?? process.env.AWS_PROFILE ?? 'leandeploy';
+    this.client = new CodeBuildClient({
+      region,
+      credentials: createCredentialsProvider(profile),
+    });
+  }
+
+  public async startBuild(options: CodeBuildStartOptions): Promise<{ readonly buildId: string }> {
+    const envOverrides = [
+      {
+        name: 'LEANDEPLOY_MODE',
+        value: options.mode,
+        type: 'PLAINTEXT' as const,
+      },
+      ...(options.sourceZipSha256
+        ? [
+            {
+              name: 'LEANDEPLOY_SOURCE_ZIP_SHA256',
+              value: options.sourceZipSha256,
+              type: 'PLAINTEXT' as const,
+            },
+          ]
+        : []),
+    ];
+
+    const response = await this.client.send(
+      new StartBuildCommand({
+        projectName: options.projectName,
+        environmentVariablesOverride: envOverrides,
+      }),
+    );
+    if (!response.build?.id) {
+      throw new Error(`CodeBuild StartBuild on "${options.projectName}" did not return a build ID.`);
+    }
+    return { buildId: response.build.id };
+  }
+
+  public async getBuild(buildId: string): Promise<CodeBuildBuildResult> {
+    const response = await this.client.send(
+      new BatchGetBuildsCommand({
+        ids: [buildId],
+      }),
+    );
+    const build = response.builds?.[0];
+    if (!build) {
+      throw new Error(`CodeBuild build "${buildId}" not found.`);
+    }
+
+    const startTime = build.startTime?.getTime();
+    const endTime = build.endTime?.getTime() ?? Date.now();
+    const durationMs = startTime ? Math.max(0, endTime - startTime) : 0;
+
+    let artifactBucketName: string | undefined;
+    let artifactKeyPrefix: string | undefined;
+    const s3Location = build.artifacts?.location;
+    if (s3Location?.startsWith('arn:aws:s3:::')) {
+      const remainder = s3Location.slice('arn:aws:s3:::'.length);
+      const slashIndex = remainder.indexOf('/');
+      if (slashIndex > 0) {
+        artifactBucketName = remainder.slice(0, slashIndex);
+        artifactKeyPrefix = remainder.slice(slashIndex + 1).replace(/\/+$/, '');
+      } else {
+        artifactBucketName = remainder;
+      }
+    }
+
+    const status = (build.buildStatus ?? 'IN_PROGRESS') as CodeBuildBuildResult['buildStatus'];
+
+    return {
+      buildId,
+      buildStatus: status,
+      durationMs,
+      ...(artifactBucketName ? { artifactBucketName } : {}),
+      ...(artifactKeyPrefix ? { artifactKeyPrefix } : {}),
+      ...(build.logs?.deepLink ? { logsDeepLink: build.logs.deepLink } : {}),
+    };
   }
 }

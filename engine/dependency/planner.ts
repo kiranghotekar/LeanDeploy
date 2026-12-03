@@ -1,11 +1,19 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import type {
   BaselineStatus,
   DeploymentPlan,
   ServiceName,
   ServicePlanDecision,
+  SourceMetadata,
 } from '../types';
 import { SERVICE_NAMES } from '../types';
-import { analyzeGitDiff, type GitCommandRunner, getHeadCommitSha } from './git-diff';
+import {
+  analyzeGitDiff,
+  type GitCommandRunner,
+  getHeadCommitSha,
+  isValidFullCommitSha,
+} from './git-diff';
 import { DependencyGraph, normalizePosixPath } from './graph';
 
 export interface CreateDeploymentPlanOptions {
@@ -13,10 +21,33 @@ export interface CreateDeploymentPlanOptions {
   readonly baseCommit?: string | null;
   readonly targetCommit?: string;
   readonly changedFilesOverride?: readonly string[];
+  readonly sourceMetadata?: SourceMetadata;
+  readonly sourceMetadataPath?: string;
+  readonly verifySourceIntegrity?: (repoRoot: string, metadata: SourceMetadata) => boolean;
   readonly graph?: DependencyGraph;
   readonly gitRunner?: GitCommandRunner;
   readonly verifyWorkspaceImports?: boolean;
   readonly generatedAt?: string;
+}
+
+export function loadSourceMetadataIfPresent(
+  repoRoot: string,
+  explicitPath?: string,
+): SourceMetadata | undefined {
+  const candidatePath = explicitPath
+    ? path.isAbsolute(explicitPath)
+      ? explicitPath
+      : path.join(repoRoot, explicitPath)
+    : path.join(repoRoot, '.leandeploy', 'source-metadata.json');
+
+  if (!fs.existsSync(candidatePath)) {
+    if (explicitPath) {
+      throw new Error(`Trusted source metadata file not found at: ${candidatePath}`);
+    }
+    return undefined;
+  }
+
+  return JSON.parse(fs.readFileSync(candidatePath, 'utf8')) as SourceMetadata;
 }
 
 const GLOBAL_TRIGGER_EXACT = new Set([
@@ -80,6 +111,12 @@ export function createDeploymentPlan(options: CreateDeploymentPlanOptions): Depl
   let changedFiles: readonly string[];
   let diffFallbackReason: string | null = null;
 
+  const resolvedSourceMetadata =
+    options.sourceMetadata ??
+    (options.sourceMetadataPath || !fs.existsSync(path.join(options.repoRoot, '.git'))
+      ? loadSourceMetadataIfPresent(options.repoRoot, options.sourceMetadataPath)
+      : undefined);
+
   if (options.changedFilesOverride !== undefined) {
     baselineStatus = 'valid';
     baseCommit = options.baseCommit ?? 'simulated-baseline';
@@ -88,6 +125,36 @@ export function createDeploymentPlan(options: CreateDeploymentPlanOptions): Depl
     changedFiles = Array.from(
       new Set(options.changedFilesOverride.map(normalizePosixPath)),
     ).sort();
+  } else if (resolvedSourceMetadata) {
+    if (!isValidFullCommitSha(resolvedSourceMetadata.targetCommit)) {
+      throw new Error(
+        `Invalid targetCommit in trusted source metadata: "${resolvedSourceMetadata.targetCommit}"`,
+      );
+    }
+    if (!resolvedSourceMetadata.gitCleanVerified) {
+      throw new Error(
+        'Source metadata was not generated from a clean verified Git checkout (gitCleanVerified=false).',
+      );
+    }
+    if (
+      options.verifySourceIntegrity &&
+      !options.verifySourceIntegrity(options.repoRoot, resolvedSourceMetadata)
+    ) {
+      throw new Error(
+        `Source tree SHA-256 verification failed against trusted source metadata (${resolvedSourceMetadata.sourceArchiveSha256}).`,
+      );
+    }
+
+    baselineStatus = resolvedSourceMetadata.baselineStatus;
+    baseCommit = resolvedSourceMetadata.baseCommit;
+    targetCommit = resolvedSourceMetadata.targetCommit;
+    changedFiles = Array.from(
+      new Set(resolvedSourceMetadata.changedFiles.map(normalizePosixPath)),
+    ).sort();
+    diffFallbackReason = resolvedSourceMetadata.fallbackToFullBuild
+      ? (resolvedSourceMetadata.fallbackReason ??
+        'Trusted source metadata requested safe full-build fallback.')
+      : null;
   } else {
     const diff = analyzeGitDiff({
       repoRoot: options.repoRoot,

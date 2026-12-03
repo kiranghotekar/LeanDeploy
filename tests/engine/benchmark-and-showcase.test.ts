@@ -48,7 +48,9 @@ describe('benchmarks and showcase', () => {
         'text-service': '2',
         'utility-service': '2',
       });
-      expect(report.recoveryBenchmark.lastSuccessfulCommitPreserved).toBe('commit-shared-v2');
+      expect(report.recoveryBenchmark.lastSuccessfulCommitPreserved).toBe(
+        'bbbb222222222222222222222222222222222222',
+      );
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

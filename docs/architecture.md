@@ -23,10 +23,10 @@ flowchart TB
         CW["CloudWatch LogGroups (7-day retention)"]
     end
 
-    Builder -->|"ZIP artifacts + build manifests"| ReleaseMgr["Release Manager (engine/release)"]
-    Builder -->|"S3 source archive (tmp/source/)"| S3
-    CB -->|"Reads tmp/source/ & writes releases/codebuild/"| S3
-    ReleaseMgr -->|"S3 state, lock, recovery journal (state/)"| S3
+    Builder -->|"ZIP artifacts + provenanced manifests"| ReleaseMgr["Release Manager (engine/release)"]
+    Builder -->|"Clean Git archive + .leandeploy/source-metadata.json (tmp/source/)"| S3
+    CB -->|"Consumes source-metadata.json & writes releases/codebuild/"| S3
+    ReleaseMgr -->|"S3 state, conservative lock, recovery journal (state/)"| S3
     ReleaseMgr -->|"UpdateFunctionCode, PublishVersion, Smoke Test, UpdateAlias"| L1
     ReleaseMgr -->|"UpdateFunctionCode, PublishVersion, Smoke Test, UpdateAlias"| L2
     ReleaseMgr -->|"UpdateFunctionCode, PublishVersion, Smoke Test, UpdateAlias"| L3
@@ -50,8 +50,17 @@ flowchart TB
 | **CDK Stacks** | `infra/lib/leandeploy-pipeline-stack.ts` | Standalone CodeBuild CI/CD pipeline stack isolated from workload releases |
 | **Intelligence Engine** | `engine/dependency/` | Static import scanner, cycle detector, Git diff baseline validator, impact planner |
 | **Build & Cost Pipeline** | `engine/pipeline/` | `esbuild` + deterministic `jszip` packager, fingerprint cache reuse, cost estimator |
-| **Release & Recovery** | `engine/release/` | Serialized S3 lock, candidate smoke tests, alias promotion, recovery journal, rollback |
+| **Release & Recovery** | `engine/release/` | Serialized S3 lock, pre-flight drift/hash checks, smoke tests, alias promotion, recovery journal, `cloud:run` orchestrator |
 | **Showcase & Benchmarks** | `engine/showcase/`, `benchmarks/` | Multi-strategy comparison harness, CLI report, local static HTML dashboard |
+
+## Trusted Source Provenance & Release Safety Boundaries
+
+Because AWS CodeBuild receives an S3 ZIP archive rather than a `.git` directory, LeanDeploy generates trusted provenance from a verified clean Git checkout prior to upload:
+
+1. **Packaging (`engine/pipeline/packager.ts`)**: `packageRepositorySourceZip` verifies a clean working tree against HEAD (unless `allowDirty` is explicitly passed for local tests), computes `git diff <baseCommit>..HEAD`, hashes the packaged workspace tree (`sourceTreeSha256`), and embeds `.leandeploy/source-metadata.json` (`targetCommit`, `baseCommit`, `changedFiles`, `sourceTreeSha256`, `sourceArchiveKey`) inside `leandeploy-source.zip`.
+2. **Planning & Building (`engine/dependency/planner.ts`, `engine/pipeline/builder.ts`)**: When `.git` is absent (such as inside CodeBuild), the planner and builder automatically load `.leandeploy/source-metadata.json`, verify `sourceTreeSha256` against the extracted workspace files, and stamp every `BuildManifest` with structured `BuildProvenance` (`trusted-source-metadata`, `git-local`, or `simulated-override`).
+3. **Cloud Orchestration & Validation (`engine/release/cloud-orchestrator.ts`, `engine/release/release-manager.ts`)**: `cloud:run` reads the live S3 deployment state baseline (originally commit `3f957ff`), packages clean Git source, uploads to S3, runs `leandeploy-ci-pipeline`, downloads and verifies the CodeBuild `build-manifest.json` and ZIP SHA-256 digests, and blocks real AWS alias updates unless `--apply-release` is explicitly supplied under human approval. `ReleaseManager.executeRelease` rejects missing baselines, `simulated-override` provenance, target/base SHA mismatches, live-alias drift (`ReleaseStateMismatchError`), and tampered ZIP hashes.
+4. **Conservative Lock & Failure Journal (`engine/release/state-store.ts`)**: Expired S3 release locks are **not** automatically stolen by another deployment; operators inspect and clear them explicitly with `release:unlock`. Promotion, verification, rollback, and final S3 state-commit failures record explicit terminal states (`ROLLED_BACK`, `RECOVERY_FAILED`, or `STATE_COMMIT_FAILED`) rather than claiming atomic cross-service transactions.
 
 ## AWS CDK Construct Library and Toolkit Usage
 
@@ -70,7 +79,7 @@ LeanDeploy directly uses the official **AWS CDK v2 Construct Library** (`aws-cdk
 
 ## Evaluation of Official AWS CDK Blocks (`aws/cdk-blocks`)
 
-> **Integration Status:** LeanDeploy **does not** install or integrate `@aws-cdk-blocks/*`. All infrastructure and runtime code uses the standard AWS CDK v2 Construct Library (`aws-cdk-lib`) and AWS SDK v3 (`@aws-sdk/client-lambda`, `@aws-sdk/client-s3`).
+> **Integration Status:** LeanDeploy **does not** install or integrate `@aws-cdk-blocks/*`. All infrastructure and runtime code uses the standard AWS CDK v2 Construct Library (`aws-cdk-lib`) and AWS SDK v3 (`@aws-sdk/client-lambda`, `@aws-sdk/client-s3`, `@aws-sdk/client-codebuild`).
 
 ### What Official AWS CDK Blocks Provides
 

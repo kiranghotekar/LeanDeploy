@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { isValidFullCommitSha } from '../dependency/git-diff';
 import { SERVICE_FUNCTION_NAMES } from '../dependency/graph';
+import { sha256Buffer } from '../pipeline/packager';
 import { SERVICE_NAMES, type ServiceName } from '../types';
 import { runServiceSmokeTest } from './smoke-tests';
 import {
@@ -10,9 +12,12 @@ import {
   loadDeploymentState,
   loadRecoveryJournal,
   releaseDeploymentLock,
+  ReleaseStateMismatchError,
+  ReleaseValidationError,
   saveDeploymentState,
   saveRecoveryJournal,
   StaleDeploymentPlanError,
+  StateCommitError,
 } from './state-store';
 import type {
   DeploymentState,
@@ -34,13 +39,13 @@ export interface DiscoveredServiceLiveState {
 }
 
 /**
- * Coordinates safe, serialized, multi-service Lambda releases with immutable version
- * publishing, candidate smoke tests, alias promotion, S3 deployment-state persistence,
- * recovery journals, and automatic compensating rollback on failure.
+ * Coordinates serialized multi-service Lambda releases with immutable version publishing,
+ * candidate smoke tests, alias promotion, S3 deployment-state persistence, recovery journals,
+ * conservative manual-recovery locks, and compensating rollback on failure.
  *
  * NOTE: Multi-function Lambda alias updates across services are NOT atomic in AWS.
- * This manager uses an explicit recovery journal and compensating rollback to restore
- * all modified `live` aliases back to `previousLiveVersion` when a failure occurs.
+ * This is an MVP compensating-rollback release manager using an S3 recovery journal;
+ * it does not provide distributed multi-resource transactional atomicity.
  */
 export class ReleaseManager {
   private readonly lambda: LambdaClientAdapter;
@@ -81,7 +86,7 @@ export class ReleaseManager {
   }
 
   /**
-   * Establishes a verified baseline live version (v1) and `live` alias from the
+   * Establishes a verified baseline live version and `live` alias from the
    * existing working `$LATEST` Lambda code before any future release or recovery tests.
    */
   public async initializeBaselineRelease(options: {
@@ -89,15 +94,32 @@ export class ReleaseManager {
     readonly aliasName?: string;
     readonly baselineCommit: string;
     readonly services?: readonly ServiceName[];
+    readonly allowSimulatedCommit?: boolean;
   }): Promise<DeploymentState> {
     const environment = options.environment ?? 'dev';
     const aliasName = options.aliasName ?? 'live';
     const services = options.services ?? SERVICE_NAMES;
+
+    if (!options.allowSimulatedCommit && !isValidFullCommitSha(options.baselineCommit)) {
+      throw new ReleaseValidationError(
+        `Invalid baseline commit "${options.baselineCommit}": real AWS baseline initialization requires a full 40-character Git SHA (for example, 3f957fffb75af636dc777e6882186263dac0f55b).`,
+      );
+    }
+
     const releaseId = `baseline-${Date.now()}-${randomUUID().slice(0, 8)}`;
 
     await acquireDeploymentLock(this.store, environment, releaseId);
     try {
       const currentState = await loadDeploymentState(this.store, environment);
+      if (
+        currentState.lastSuccessfulCommit !== null &&
+        currentState.lastSuccessfulCommit !== options.baselineCommit
+      ) {
+        throw new ReleaseStateMismatchError(
+          `Deployment baseline is already initialized at "${currentState.lastSuccessfulCommit}" (cannot overwrite with "${options.baselineCommit}").`,
+        );
+      }
+
       const nextServices: Partial<Record<ServiceName, ServiceReleaseRecord>> = {
         ...currentState.services,
       };
@@ -106,6 +128,11 @@ export class ReleaseManager {
         const functionName = SERVICE_FUNCTION_NAMES[service];
         const existingAlias = await this.lambda.getAlias(functionName, aliasName);
         if (existingAlias) {
+          if (existingAlias.functionVersion === '$LATEST') {
+            throw new ReleaseStateMismatchError(
+              `Existing alias "${aliasName}" on ${functionName} points to $LATEST instead of an immutable published version.`,
+            );
+          }
           await runServiceSmokeTest(this.lambda, service, aliasName, functionName);
           const latestSha = await this.lambda.getLatestCodeSha256(functionName);
           nextServices[service] = {
@@ -159,9 +186,9 @@ export class ReleaseManager {
   }
 
   /**
-   * Executes a dependency-selected release with stale-plan validation, lock protection,
-   * candidate publishing + smoke verification, recovery journal updates, and automatic
-   * compensating alias rollback on promotion or post-promotion failure.
+   * Executes a dependency-selected release with strict provenance/manifest validation,
+   * live-alias state drift verification, serialized S3 locking, candidate smoke tests,
+   * recovery journaling, and compensating alias rollback on promotion or post-promotion failure.
    */
   public async executeRelease(
     options: ReleaseExecutionOptions,
@@ -171,21 +198,105 @@ export class ReleaseManager {
     const aliasName = options.aliasName ?? 'live';
     const releaseId =
       options.releaseId ?? `rel-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const allowSimulated = options.allowSimulatedProvenance === true;
 
-    const builtServices = options.manifest.services.filter(
+    const { manifest } = options;
+
+    // 1. Pre-flight provenance & manifest integrity verification BEFORE acquiring locks or mutating AWS.
+    if (!allowSimulated) {
+      if (manifest.provenance?.sourceType === 'simulated-override') {
+        throw new ReleaseValidationError(
+          'Refusing real AWS release from a simulated-override build manifest (--files override is for local demos only).',
+        );
+      }
+      if (!isValidFullCommitSha(manifest.gitCommit)) {
+        throw new ReleaseValidationError(
+          `Refusing release with non-commit target gitCommit="${manifest.gitCommit}". Real releases require a 40-character Git SHA.`,
+        );
+      }
+      if (manifest.buildMode === 'intelligent') {
+        if (!manifest.plan) {
+          throw new ReleaseValidationError(
+            'Intelligent build manifest is missing structured deployment plan.',
+          );
+        }
+        if (manifest.plan.targetCommit !== manifest.gitCommit) {
+          throw new ReleaseValidationError(
+            `Manifest gitCommit (${manifest.gitCommit}) does not match plan.targetCommit (${manifest.plan.targetCommit}).`,
+          );
+        }
+        if (!isValidFullCommitSha(manifest.plan.baseCommit)) {
+          throw new ReleaseValidationError(
+            `Refusing release with missing or simulated plan baseline (${String(manifest.plan.baseCommit)}).`,
+          );
+        }
+      }
+    }
+
+    const builtServices = manifest.services.filter(
       (s) => s.status === 'built' || s.status === 'reused',
     );
+
+    const validatedZipBuffers = new Map<ServiceName, Buffer>();
+    for (const svc of builtServices) {
+      if (!SERVICE_NAMES.includes(svc.service)) {
+        throw new ReleaseValidationError(`Unknown service name in manifest: "${String(svc.service)}".`);
+      }
+      const expectedFnName = SERVICE_FUNCTION_NAMES[svc.service];
+      if (svc.functionName !== expectedFnName) {
+        throw new ReleaseValidationError(
+          `Manifest functionName mismatch for ${svc.service}: expected "${expectedFnName}", got "${svc.functionName}".`,
+        );
+      }
+      if (manifest.plan) {
+        if (
+          !manifest.plan.summary.selectedServiceNames.includes(svc.service) ||
+          manifest.plan.summary.skippedServiceNames.includes(svc.service)
+        ) {
+          throw new ReleaseValidationError(
+            `Manifest built service "${svc.service}" contradicts deployment plan selection.`,
+          );
+        }
+      }
+      if (!svc.zipPath || !svc.zipSha256) {
+        throw new ReleaseValidationError(
+          `Manifest service "${svc.service}" is missing zipPath or zipSha256.`,
+        );
+      }
+      const zipAbsPath = path.isAbsolute(svc.zipPath)
+        ? svc.zipPath
+        : path.join(options.repoRoot, svc.zipPath);
+      if (!fs.existsSync(zipAbsPath)) {
+        throw new ReleaseValidationError(
+          `Artifact ZIP for "${svc.service}" does not exist on disk: ${zipAbsPath}`,
+        );
+      }
+      const zipBuffer = fs.readFileSync(zipAbsPath);
+      const actualHash = sha256Buffer(zipBuffer);
+      if (actualHash !== svc.zipSha256) {
+        throw new ReleaseValidationError(
+          `Artifact ZIP SHA-256 mismatch for "${svc.service}": expected ${svc.zipSha256}, actual ${actualHash}.`,
+        );
+      }
+      validatedZipBuffers.set(svc.service, zipBuffer);
+    }
 
     await acquireDeploymentLock(this.store, environment, releaseId);
 
     try {
       const currentState = await loadDeploymentState(this.store, environment);
 
-      // Stale-plan rejection: verify the plan's baseline matches current live state.
+      // 2. Baseline presence & stale-plan rejection.
       const planBase =
         options.expectedBaseCommit !== undefined
           ? options.expectedBaseCommit
-          : (options.manifest.plan?.baseCommit ?? null);
+          : (manifest.plan?.baseCommit ?? manifest.provenance?.baseCommit ?? null);
+
+      if (!allowSimulated && currentState.lastSuccessfulCommit === null) {
+        throw new StaleDeploymentPlanError(
+          `No initial deployment baseline exists in environment "${environment}". Run release-init-baseline with commit 3f957ff... before executing releases.`,
+        );
+      }
 
       if (
         currentState.lastSuccessfulCommit !== null &&
@@ -198,10 +309,16 @@ export class ReleaseManager {
         );
       }
 
+      if (!allowSimulated && planBase === null && builtServices.length > 0) {
+        throw new StaleDeploymentPlanError(
+          'Missing deployment baseline in plan/manifest; real AWS releases require a verified baseCommit matching current deployed state.',
+        );
+      }
+
       if (builtServices.length === 0) {
         const updatedState: DeploymentState = {
           ...currentState,
-          lastSuccessfulCommit: options.manifest.gitCommit,
+          lastSuccessfulCommit: manifest.gitCommit,
           lastReleaseId: releaseId,
           updatedAt: new Date().toISOString(),
         };
@@ -216,13 +333,37 @@ export class ReleaseManager {
         };
       }
 
+      // 3. Validate persisted state against actual live aliases BEFORE any AWS Lambda mutation.
       const entries: JournalServicePlanEntry[] = [];
       for (const svc of builtServices) {
-        const currentAlias = await this.lambda.getAlias(svc.functionName, aliasName);
+        const actualAlias = await this.lambda.getAlias(svc.functionName, aliasName);
+        const persistedRecord = currentState.services[svc.service];
+
+        if (!allowSimulated) {
+          if (!persistedRecord || !actualAlias) {
+            throw new ReleaseStateMismatchError(
+              `Missing live baseline or alias "${aliasName}" for ${svc.functionName} in environment "${environment}". Run release-init-baseline first.`,
+            );
+          }
+          if (actualAlias.functionVersion !== persistedRecord.liveVersion) {
+            throw new ReleaseStateMismatchError(
+              `State drift detected for ${svc.functionName}: persisted state expects "${aliasName}" -> v${persistedRecord.liveVersion}, but AWS alias currently points to v${actualAlias.functionVersion}.`,
+            );
+          }
+        } else if (
+          persistedRecord &&
+          actualAlias &&
+          actualAlias.functionVersion !== persistedRecord.liveVersion
+        ) {
+          throw new ReleaseStateMismatchError(
+            `State drift detected for ${svc.functionName}: persisted state expects "${aliasName}" -> v${persistedRecord.liveVersion}, but live alias points to v${actualAlias.functionVersion}.`,
+          );
+        }
+
         entries.push({
           service: svc.service,
           functionName: svc.functionName,
-          previousLiveVersion: currentAlias?.functionVersion ?? null,
+          previousLiveVersion: actualAlias?.functionVersion ?? null,
           artifactZipSha256: svc.zipSha256,
           promoted: false,
           rolledBack: false,
@@ -234,7 +375,7 @@ export class ReleaseManager {
         releaseId,
         environment,
         baseCommit: currentState.lastSuccessfulCommit,
-        targetCommit: options.manifest.gitCommit,
+        targetCommit: manifest.gitCommit,
         aliasName,
         status: 'STARTED',
         startedAt: new Date().toISOString(),
@@ -243,20 +384,14 @@ export class ReleaseManager {
       };
       await saveRecoveryJournal(this.store, journal);
 
-      // Phase A: Upload candidate code and publish immutable numbered versions (without touching live aliases).
+      // Phase A: Upload candidate code and publish immutable numbered versions.
       for (let idx = 0; idx < builtServices.length; idx += 1) {
         const svc = builtServices[idx]!;
         const entry = entries[idx]!;
-        if (!svc.zipPath) {
-          throw new Error(`Built service "${svc.service}" is missing zipPath.`);
-        }
-        const zipAbsPath = path.isAbsolute(svc.zipPath)
-          ? svc.zipPath
-          : path.join(options.repoRoot, svc.zipPath);
-        const zipBuffer = fs.readFileSync(zipAbsPath);
+        const zipBuffer = validatedZipBuffers.get(svc.service)!;
 
         if (options.uploadArtifactsToS3 && this.store.putArtifactBuffer) {
-          const artifactKey = `releases/${svc.service}/${options.manifest.gitCommit}-${svc.zipSha256?.slice(0, 12) ?? 'pkg'}.zip`;
+          const artifactKey = `releases/${svc.service}/${manifest.gitCommit}-${svc.zipSha256?.slice(0, 12) ?? 'pkg'}.zip`;
           await this.store.putArtifactBuffer(artifactKey, zipBuffer);
         }
 
@@ -264,7 +399,7 @@ export class ReleaseManager {
         await this.lambda.waitUntilFunctionUpdated(svc.functionName);
         const published = await this.lambda.publishVersion(
           svc.functionName,
-          `LeanDeploy release ${releaseId} (${options.manifest.gitCommit})`,
+          `LeanDeploy release ${releaseId} (${manifest.gitCommit})`,
           codeSha256,
         );
 
@@ -395,7 +530,8 @@ export class ReleaseManager {
         };
       }
 
-      // Phase E: Commit new baseline ONLY after all promotions & verifications succeed.
+      // Phase E: Persist new baseline ONLY after all promotions & verifications succeed.
+      // Never falsely report ROLLED_BACK if state persistence fails after live aliases moved.
       const nextServices: Partial<Record<ServiceName, ServiceReleaseRecord>> = {
         ...currentState.services,
       };
@@ -415,20 +551,36 @@ export class ReleaseManager {
       const nextState: DeploymentState = {
         schemaVersion: '1.0',
         environment,
-        lastSuccessfulCommit: options.manifest.gitCommit,
+        lastSuccessfulCommit: manifest.gitCommit,
         lastReleaseId: releaseId,
         updatedAt: committedAt,
         services: nextServices,
       };
-      await saveDeploymentState(this.store, nextState);
 
-      journal = {
-        ...journal,
-        status: 'COMMITTED',
-        updatedAt: committedAt,
-        entries: [...entries],
-      };
-      await saveRecoveryJournal(this.store, journal);
+      try {
+        await saveDeploymentState(this.store, nextState);
+        journal = {
+          ...journal,
+          status: 'COMMITTED',
+          updatedAt: committedAt,
+          entries: [...entries],
+        };
+        await saveRecoveryJournal(this.store, journal);
+      } catch (stateCommitError) {
+        const msg = `Live Lambda aliases promoted and verified, but persisting S3 deployment state failed: ${(stateCommitError as Error).message}`;
+        try {
+          await saveRecoveryJournal(this.store, {
+            ...journal,
+            status: 'STATE_COMMIT_FAILED',
+            failureReason: msg,
+            updatedAt: new Date().toISOString(),
+            entries: [...entries],
+          });
+        } catch {
+          // Best-effort journal update; preserve original StateCommitError.
+        }
+        throw new StateCommitError(msg);
+      }
 
       return {
         releaseId,
@@ -497,8 +649,13 @@ export class ReleaseManager {
     try {
       for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
         const entry = entries[idx]!;
-        if (!entry.promoted || entry.previousLiveVersion === null) {
+        if (!entry.promoted) {
           continue;
+        }
+        if (entry.previousLiveVersion === null) {
+          throw new Error(
+            `Cannot automatically roll back ${entry.functionName}: no previousLiveVersion existed prior to release ${journal.releaseId}.`,
+          );
         }
 
         await this.lambda.updateAlias(
@@ -507,6 +664,13 @@ export class ReleaseManager {
           entry.previousLiveVersion,
           `Compensating rollback from failed release ${journal.releaseId}`,
         );
+
+        const verifiedAlias = await this.lambda.getAlias(entry.functionName, journal.aliasName);
+        if (!verifiedAlias || verifiedAlias.functionVersion !== entry.previousLiveVersion) {
+          throw new Error(
+            `Rollback verification failed for ${entry.functionName}: expected alias "${journal.aliasName}" -> v${entry.previousLiveVersion}, got v${verifiedAlias?.functionVersion ?? 'missing'}.`,
+          );
+        }
 
         entries[idx] = {
           ...entry,
@@ -529,7 +693,11 @@ export class ReleaseManager {
         updatedAt: new Date().toISOString(),
         entries: [...entries],
       };
-      await saveRecoveryJournal(this.store, failedJournal);
+      try {
+        await saveRecoveryJournal(this.store, failedJournal);
+      } catch {
+        // Best-effort journal persistence.
+      }
       throw rollbackError;
     }
 

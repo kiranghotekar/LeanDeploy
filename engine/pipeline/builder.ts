@@ -2,28 +2,34 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { getHeadCommitSha } from '../dependency/git-diff';
+import { getHeadCommitSha, isValidFullCommitSha } from '../dependency/git-diff';
 import {
   DependencyGraph,
   normalizePosixPath,
   SERVICE_FUNCTION_NAMES,
 } from '../dependency/graph';
-import { createDeploymentPlan } from '../dependency/planner';
+import {
+  createDeploymentPlan,
+  loadSourceMetadataIfPresent,
+} from '../dependency/planner';
 import {
   type BuildManifest,
   type BuildMode,
+  type BuildProvenance,
   type CostModelConfig,
   type DeploymentPlan,
   type PipelineComparison,
   SERVICE_NAMES,
   type ServiceBuildResult,
   type ServiceName,
+  type SourceMetadata,
 } from '../types';
 import { DEFAULT_COST_MODEL, estimateBuildCost } from './cost-model';
 import {
   bundleAndPackageService,
   computeServiceSourceFingerprint,
   sha256Buffer,
+  verifySourceMetadataTreeHash,
 } from './packager';
 
 export interface RunBuildPipelineOptions {
@@ -36,6 +42,8 @@ export interface RunBuildPipelineOptions {
   readonly baseCommit?: string | null;
   readonly targetCommit?: string;
   readonly changedFilesOverride?: readonly string[];
+  readonly sourceMetadata?: SourceMetadata;
+  readonly sourceMetadataPath?: string;
   readonly graph?: DependencyGraph;
   readonly costModel?: CostModelConfig;
   readonly checkRunner?: (repoRoot: string) => void;
@@ -128,6 +136,21 @@ export async function runBuildPipeline(
     fs.mkdirSync(cacheDir, { recursive: true });
   }
 
+  const resolvedSourceMetadata =
+    options.sourceMetadata ??
+    (options.sourceMetadataPath || !fs.existsSync(path.join(options.repoRoot, '.git'))
+      ? loadSourceMetadataIfPresent(options.repoRoot, options.sourceMetadataPath)
+      : undefined);
+
+  if (
+    resolvedSourceMetadata &&
+    !verifySourceMetadataTreeHash(options.repoRoot, resolvedSourceMetadata)
+  ) {
+    throw new Error(
+      `Extracted source tree does not match trusted source metadata hash (${resolvedSourceMetadata.sourceArchiveSha256}).`,
+    );
+  }
+
   let planDurationMs = 0;
   let plan: DeploymentPlan | undefined;
   let selectedServices = new Set<ServiceName>(SERVICE_NAMES);
@@ -140,6 +163,7 @@ export async function runBuildPipeline(
       baseCommit: options.baseCommit,
       targetCommit: options.targetCommit,
       changedFilesOverride: options.changedFilesOverride,
+      sourceMetadata: resolvedSourceMetadata,
       graph,
     });
     planDurationMs = Number((performance.now() - planStart).toFixed(2));
@@ -288,12 +312,41 @@ export async function runBuildPipeline(
     options.costModel ?? DEFAULT_COST_MODEL,
   );
 
+  const resolvedCommit =
+    resolvedSourceMetadata?.targetCommit ??
+    plan?.targetCommit ??
+    options.targetCommit ??
+    getHeadCommitSha(options.repoRoot);
+
+  const provenance: BuildProvenance = options.changedFilesOverride !== undefined
+    ? {
+        sourceType: 'simulated-override',
+        targetCommit: resolvedCommit,
+        baseCommit: options.baseCommit ?? 'simulated-baseline',
+        gitCleanVerified: false,
+      }
+    : resolvedSourceMetadata
+      ? {
+          sourceType: 'trusted-source-metadata',
+          targetCommit: resolvedSourceMetadata.targetCommit,
+          baseCommit: resolvedSourceMetadata.baseCommit,
+          sourceArchiveSha256: resolvedSourceMetadata.sourceArchiveSha256,
+          gitCleanVerified: resolvedSourceMetadata.gitCleanVerified,
+        }
+      : {
+          sourceType: 'git-local',
+          targetCommit: resolvedCommit,
+          baseCommit: plan?.baseCommit ?? options.baseCommit ?? null,
+          gitCleanVerified: isValidFullCommitSha(resolvedCommit),
+        };
+
   const manifest: BuildManifest = {
     schemaVersion: '1.0',
     generatedAt: new Date().toISOString(),
-    gitCommit: options.targetCommit ?? getHeadCommitSha(options.repoRoot),
+    gitCommit: resolvedCommit,
     buildMode: options.mode,
     checksExecuted: runChecks,
+    provenance,
     ...(plan ? { plan } : {}),
     services: serviceResults,
     actualMeasurements,

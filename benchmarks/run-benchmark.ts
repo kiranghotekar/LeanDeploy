@@ -271,13 +271,17 @@ async function runRecoveryBenchmark(
   repoRoot: string,
   benchWorkDir: string,
 ): Promise<RecoveryBenchmarkResult> {
+  const benchCommitV1 = 'aaaa111111111111111111111111111111111111';
+  const benchCommitV2 = 'bbbb222222222222222222222222222222222222';
+  const benchCommitV3 = 'cccc333333333333333333333333333333333333';
+
   const lambda = new InMemoryLambdaAdapter();
   const store = new InMemoryStateStoreAdapter();
   const manager = new ReleaseManager(lambda, store);
 
   await manager.initializeBaselineRelease({
     environment: 'bench',
-    baselineCommit: 'commit-baseline-v1',
+    baselineCommit: benchCommitV1,
   });
 
   const sharedManifest = await runBuildPipeline({
@@ -287,14 +291,16 @@ async function runRecoveryBenchmark(
     reuseCache: false,
     runChecks: false,
     changedFilesOverride: ['packages/shared/text.ts'],
-    targetCommit: 'commit-shared-v2',
+    baseCommit: benchCommitV1,
+    targetCommit: benchCommitV2,
   });
 
   const goodRelease = await manager.executeRelease({
     environment: 'bench',
     manifest: sharedManifest,
     repoRoot,
-    expectedBaseCommit: 'commit-baseline-v1',
+    expectedBaseCommit: benchCommitV1,
+    allowSimulatedProvenance: true,
   });
 
   // Intentionally fail post-promotion verification on utility-service v3 after
@@ -303,14 +309,15 @@ async function runRecoveryBenchmark(
 
   const failingManifest: BuildManifest = {
     ...sharedManifest,
-    gitCommit: 'commit-bad-v3',
+    gitCommit: benchCommitV3,
   };
 
   const rollbackRelease = await manager.executeRelease({
     environment: 'bench',
     manifest: failingManifest,
     repoRoot,
-    expectedBaseCommit: 'commit-shared-v2',
+    expectedBaseCommit: benchCommitV2,
+    allowSimulatedProvenance: true,
   });
 
   const imageAlias = await lambda.getAlias('leandeploy-image-service', 'live');

@@ -19,12 +19,13 @@ phases:
     commands:
       - |
         if [ "$LEANDEPLOY_MODE" = "intelligent" ]; then
-          npm run pipeline:intelligent -- --skip-checks
+          npm run pipeline:intelligent -- --skip-checks --source-metadata .leandeploy/source-metadata.json
         else
-          npm run pipeline:baseline -- --skip-checks
+          npm run pipeline:baseline -- --skip-checks --source-metadata .leandeploy/source-metadata.json
         fi
 
 artifacts:
   files:
-    - "build-artifacts/**/*"
+    - "build-artifacts/baseline/**/*"
+    - "build-artifacts/intelligent/**/*"
   discard-paths: no
