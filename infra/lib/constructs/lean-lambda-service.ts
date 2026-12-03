@@ -43,6 +43,12 @@ export interface LeanLambdaServiceProps {
    */
   readonly timeout?: cdk.Duration;
   /**
+   * Optional pre-built / SDK-managed Lambda code artifact.
+   * When supplied, NodejsFunction skips local bundling so CDK infrastructure updates
+   * do not overwrite independently managed release code with unpromoted workspace edits.
+   */
+  readonly pinnedCode?: lambda.Code;
+  /**
    * Optional environment variables passed to the Lambda function.
    */
   readonly environment?: Record<string, string>;
@@ -84,7 +90,7 @@ export class LeanLambdaService extends Construct {
     this.function = new NodejsFunction(this, 'Function', {
       functionName,
       description: props.description,
-      entry: props.entry,
+      ...(props.pinnedCode ? { code: props.pinnedCode } : { entry: props.entry }),
       handler: props.handler ?? 'handler',
       runtime: lambda.Runtime.NODEJS_24_X,
       memorySize: props.memorySize ?? 128,
@@ -92,13 +98,17 @@ export class LeanLambdaService extends Construct {
       role: this.executionRole,
       logGroup: this.logGroup,
       environment: props.environment,
-      bundling: {
-        forceDockerBundling: false,
-        format: OutputFormat.CJS,
-        target: 'node24',
-        minify: true,
-        sourceMap: true,
-      },
+      ...(props.pinnedCode
+        ? {}
+        : {
+            bundling: {
+              forceDockerBundling: false,
+              format: OutputFormat.CJS,
+              target: 'node24',
+              minify: true,
+              sourceMap: true,
+            },
+          }),
     });
 
     this.logGroup.grantWrite(this.executionRole).applyBefore(this.function);

@@ -1,15 +1,28 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib/core';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import { Construct } from 'constructs';
 import { LeanLambdaService } from './constructs/lean-lambda-service';
+
+export interface PinnedReleaseArtifact {
+  readonly bucketName: string;
+  readonly objectKey: string;
+  readonly objectVersion?: string;
+}
 
 export interface LeanDeployStackProps extends cdk.StackProps {
   /**
    * Logical deployment environment identifier (for example, dev, staging, or prod).
    */
   readonly environmentName?: string;
+  /**
+   * Optional map of service names to existing S3 release artifacts managed by the
+   * LeanDeploy Release Manager. When present, CDK pins CloudFormation `Code` to the
+   * active release artifact rather than overwriting SDK-managed deployments.
+   */
+  readonly pinnedArtifacts?: Readonly<Record<string, PinnedReleaseArtifact>>;
 }
 
 function findRepoRoot(startDir: string): string {
@@ -51,22 +64,41 @@ export class LeanDeployStack extends cdk.Stack {
 
     const repoRoot = findRepoRoot(__dirname);
 
+    const resolvePinnedCode = (serviceName: string): lambda.Code | undefined => {
+      const pinned = props.pinnedArtifacts?.[serviceName];
+      if (!pinned) {
+        return undefined;
+      }
+      const bucket = s3.Bucket.fromBucketName(
+        this,
+        `PinnedArtifactBucket-${serviceName}`,
+        pinned.bucketName,
+      );
+      return lambda.Code.fromBucket(bucket, pinned.objectKey, pinned.objectVersion);
+    };
+
+    const imagePinnedCode = resolvePinnedCode('image-service');
     this.imageService = new LeanLambdaService(this, 'ImageService', {
       serviceName: 'image-service',
       entry: path.join(repoRoot, 'services', 'image-service', 'handler.ts'),
       description: 'LeanDeploy sample workload: bounded grayscale pixel inversion',
+      ...(imagePinnedCode ? { pinnedCode: imagePinnedCode } : {}),
     });
 
+    const textPinnedCode = resolvePinnedCode('text-service');
     this.textService = new LeanLambdaService(this, 'TextService', {
       serviceName: 'text-service',
       entry: path.join(repoRoot, 'services', 'text-service', 'handler.ts'),
       description: 'LeanDeploy sample workload: deterministic text word and character count',
+      ...(textPinnedCode ? { pinnedCode: textPinnedCode } : {}),
     });
 
+    const utilityPinnedCode = resolvePinnedCode('utility-service');
     this.utilityService = new LeanLambdaService(this, 'UtilityService', {
       serviceName: 'utility-service',
       entry: path.join(repoRoot, 'services', 'utility-service', 'handler.ts'),
       description: 'LeanDeploy sample workload: normalized text SHA-256 hashing',
+      ...(utilityPinnedCode ? { pinnedCode: utilityPinnedCode } : {}),
     });
 
     // Private artifact and state bucket.

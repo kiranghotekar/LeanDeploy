@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 import * as cdk from 'aws-cdk-lib/core';
 import { LeanDeployStack } from '../lib/leandeploy-stack';
+import {
+  DEFAULT_ARTIFACTS_BUCKET_NAME,
+  LeanDeployPipelineStack,
+} from '../lib/leandeploy-pipeline-stack';
 
 const DEFAULT_REGION = 'ap-south-1';
 
@@ -22,10 +26,25 @@ const targetAccount =
 
 const environmentName = getContextString(app, 'leandeploy:env') ?? 'dev';
 
+const artifactsBucketName =
+  getContextString(app, 'leandeploy:artifactsBucketName') ??
+  DEFAULT_ARTIFACTS_BUCKET_NAME;
+
 new LeanDeployStack(app, 'LeanDeployStack', {
   description:
     'LeanDeploy foundation stack for cost-aware intelligent CI/CD (Phase 01)',
   environmentName,
+  env: {
+    ...(targetAccount ? { account: targetAccount } : {}),
+    region: targetRegion,
+  },
+});
+
+new LeanDeployPipelineStack(app, 'LeanDeployPipelineStack', {
+  description:
+    'LeanDeploy AWS CodeBuild CI/CD pipeline stack (isolated from workload releases)',
+  environmentName,
+  artifactsBucketName,
   env: {
     ...(targetAccount ? { account: targetAccount } : {}),
     region: targetRegion,

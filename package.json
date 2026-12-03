@@ -8,6 +8,14 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "plan": "tsx engine/cli.ts plan",
+    "pipeline:baseline": "tsx engine/cli.ts build --mode baseline",
+    "pipeline:intelligent": "tsx engine/cli.ts build --mode intelligent",
+    "pipeline:compare": "tsx engine/cli.ts compare",
+    "pipeline:package-source": "tsx engine/cli.ts package-source",
+    "benchmark": "tsx engine/cli.ts benchmark",
+    "showcase": "tsx engine/cli.ts showcase",
+    "showcase:serve": "tsx engine/cli.ts showcase --serve",
     "cdk": "cdk",
     "cdk:ls": "cdk ls",
     "cdk:synth": "cdk synth",
@@ -26,7 +34,12 @@
     "vitest": "^5.1.2"
   },
   "dependencies": {
+    "@aws-sdk/client-lambda": "^3.1184.0",
+    "@aws-sdk/client-s3": "^3.1184.0",
+    "@aws-sdk/client-sts": "^3.1184.0",
+    "@aws-sdk/credential-providers": "^3.1184.0",
     "aws-cdk-lib": "^2.278.0",
-    "constructs": "^10.8.1"
+    "constructs": "^10.8.1",
+    "jszip": "^3.10.2"
   }
 }

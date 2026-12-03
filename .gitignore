@@ -7,3 +7,5 @@ cdk.out/
 *.pem
 *.log
 coverage/
+build-artifacts/
+.leandeploy/

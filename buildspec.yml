@@ -1,0 +1,30 @@
+version: 0.2
+
+env:
+  variables:
+    LEANDEPLOY_MODE: "baseline"
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 22
+    commands:
+      - node --version
+      - npm ci
+  pre_build:
+    commands:
+      - npm run typecheck
+      - npm test
+  build:
+    commands:
+      - |
+        if [ "$LEANDEPLOY_MODE" = "intelligent" ]; then
+          npm run pipeline:intelligent -- --skip-checks
+        else
+          npm run pipeline:baseline -- --skip-checks
+        fi
+
+artifacts:
+  files:
+    - "build-artifacts/**/*"
+  discard-paths: no
