@@ -1,5 +1,15 @@
 export const MAX_TEXT_LENGTH = 10_000;
 
+const WHITESPACE_RUN_REGEX = /\s+/g;
+
+function assertWithinMaxTextLength(value: string, fieldLabel: string): void {
+  if (value.length > MAX_TEXT_LENGTH) {
+    throw new TextValidationError(
+      `${fieldLabel} exceeds maximum length of ${MAX_TEXT_LENGTH} characters (received ${value.length}).`,
+    );
+  }
+}
+
 /**
  * Error thrown when input text payloads fail validation rules.
  */
@@ -27,11 +37,7 @@ export function extractTextInput(payload: unknown): string {
     throw new TextValidationError('Field "text" must be a string.');
   }
 
-  if (candidate.length > MAX_TEXT_LENGTH) {
-    throw new TextValidationError(
-      `Field "text" exceeds maximum length of ${MAX_TEXT_LENGTH} characters (received ${candidate.length}).`,
-    );
-  }
+  assertWithinMaxTextLength(candidate, 'Field "text"');
 
   return candidate;
 }
@@ -45,13 +51,9 @@ export function normalizeText(rawText: string): string {
     throw new TextValidationError('Input text must be a string.');
   }
 
-  if (rawText.length > MAX_TEXT_LENGTH) {
-    throw new TextValidationError(
-      `Input text exceeds maximum length of ${MAX_TEXT_LENGTH} characters (received ${rawText.length}).`,
-    );
-  }
+  assertWithinMaxTextLength(rawText, 'Input text');
 
-  const normalized = rawText.normalize('NFC').trim().replace(/\s+/g, ' ');
+  const normalized = rawText.normalize('NFC').trim().replace(WHITESPACE_RUN_REGEX, ' ');
   if (normalized.length === 0) {
     throw new TextValidationError('Input text must not be empty or whitespace-only.');
   }
