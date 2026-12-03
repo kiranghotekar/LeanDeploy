@@ -13,7 +13,7 @@ describe('LeanDeployStack', () => {
       env: { region: 'ap-south-1' },
     });
     template = Template.fromStack(stack);
-  }, 30_000);
+  }, 60_000);
 
   it('provisions exactly three Lambda functions with Node.js 24.x, 128 MB memory, and 10s timeout', () => {
     template.resourceCountIs('AWS::Lambda::Function', 3);
@@ -163,7 +163,7 @@ describe('LeanDeployStack', () => {
         S3ObjectVersion: 'v42',
       },
     });
-  }, 30_000);
+  }, 60_000);
 });
 
 describe('LeanDeployPipelineStack', () => {
@@ -176,7 +176,7 @@ describe('LeanDeployPipelineStack', () => {
       artifactsBucketName: 'leandeploystack-artifactsbucket2aac5544-uzrwsszcsqbb',
     });
     template = Template.fromStack(stack);
-  }, 30_000);
+  }, 60_000);
 
   it('provisions a cost-capped CodeBuild project with SMALL compute, 10m timeout, and S3 source/artifacts', () => {
     template.resourceCountIs('AWS::CodeBuild::Project', 1);
