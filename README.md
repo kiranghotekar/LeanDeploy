@@ -4,16 +4,17 @@
 
 LeanDeploy models static workspace dependencies and Git diffs to build, package, smoke-test, and deploy only impacted serverless workloads while guarding multi-service Lambda releases with S3-backed state locking, recovery journals, and automatic compensating rollback.
 
-> **Current Status:** All local MVP milestones (baseline CI/CD pipeline, dependency intelligence engine, cost-aware selective builds, release/recovery orchestrator, multi-strategy benchmarks, CLI/HTML showcase dashboard, and documentation) are implemented and verified locally. Core stack `LeanDeployStack` (deployed at commit `3f957ff`) runs in `ap-south-1`; cloud deployment of `LeanDeployPipelineStack`, initial `:live` alias initialization (`3f957ff`), and live CodeBuild/release runs await explicit approval.
+> **Current Status (Showcase-Ready MVP):** Both AWS CDK stacks (`LeanDeployStack` and `LeanDeployPipelineStack`) are `CREATE_COMPLETE` in `ap-south-1`. Real AWS CodeBuild CI runs succeeded for baseline (`25546fde`), full-fallback (`838ffd6c`), and selective 2-of-3 build (`0155d568` at commit `99ecbcc`, skipping `image-service` and reducing output ZIP bytes by `29.07%`). Live AWS Lambda `:live` aliases were initialized at `3f957ff` (`v1`) and promoted via a controlled release (`rel-1796318769230-11a5bf16`) to commit `36df3ed` (`v2`), with `v1` preserved for rollback. Commit `99ecbcc` remains intentionally un-deployed in live Lambda aliases for showcase verification.
 
 ## Architecture & Documentation
 
+- [**Final Showcase & Demo Package**](docs/FINAL_DEMO_GUIDE.md) — Verified AWS deployment results, architecture/pipeline/dependency diagrams, real CodeBuild vs selective benchmark comparisons, 5–7 minute PowerShell demo script, and faculty Viva Q&A.
 - [Architecture & CDK Evaluation](docs/architecture.md) — System Mermaid diagram, AWS CDK v2 Construct Library/Toolkit usage, and official AWS CDK Blocks evaluation.
 - [Dependency Intelligence Engine](docs/dependency-engine.md) — Import verification, cycle detection, reverse traversal, Git baseline checks, and change-impact matrix.
 - [Cost-Aware Build Analysis](docs/cost-analysis.md) — Benchmark methodology separating actual measurements from modeled AWS costs across 5 scenarios.
 - [Automated Failure Recovery](docs/failure-recovery.md) — Sequence diagram, non-atomicity of multi-Lambda aliases, S3 locks/journals, compensating rollback, and CDK ownership boundary.
 - [Deployment Guide](docs/deployment-guide.md) — IAM permission requirements, stack deployment commands, and retained S3 bucket cleanup procedure.
-- [Live Showcase Demo Guide](docs/demo-guide.md) — Timed 5-to-7-minute faculty demonstration script.
+- [Original Demo Script](docs/demo-guide.md) — Pre-cloud baseline walkthrough.
 
 ## Technology Stack
 

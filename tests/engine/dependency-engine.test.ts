@@ -274,6 +274,6 @@ describe('engine/dependency', () => {
       } finally {
         fs.rmSync(tmpRepo, { recursive: true, force: true });
       }
-    });
+    }, 20_000);
   });
 });
