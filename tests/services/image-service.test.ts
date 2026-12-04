@@ -67,4 +67,32 @@ describe('services/image-service', () => {
       ImageValidationError,
     );
   });
+
+  it('includes averageInverted when includeAverage is true and supports combined summary flags', async () => {
+    const avgOnly = await handler({ pixels: [0, 64, 128, 255], includeAverage: true });
+    expect(avgOnly).toEqual({
+      pixelCount: 4,
+      invertedPixels: [255, 191, 127, 0],
+      averageInverted: 143.25,
+    });
+
+    const combined = await handler({
+      pixels: [0, 64, 128, 255],
+      includeMinMax: true,
+      includeAverage: true,
+    });
+    expect(combined).toEqual({
+      pixelCount: 4,
+      invertedPixels: [255, 191, 127, 0],
+      minInverted: 0,
+      maxInverted: 255,
+      averageInverted: 143.25,
+    });
+  });
+
+  it('rejects non-boolean includeAverage values', async () => {
+    await expect(handler({ pixels: [0, 255], includeAverage: 1 })).rejects.toThrow(
+      ImageValidationError,
+    );
+  });
 });
