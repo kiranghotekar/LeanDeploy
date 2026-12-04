@@ -51,4 +51,20 @@ describe('services/image-service', () => {
     const oversized = new Array<number>(MAX_PIXELS + 1).fill(100);
     await expect(handler({ pixels: oversized })).rejects.toThrow(/exceeds maximum length/);
   });
+
+  it('includes minInverted and maxInverted when includeMinMax is true', async () => {
+    const result = await handler({ pixels: [0, 64, 128, 255], includeMinMax: true });
+    expect(result).toEqual({
+      pixelCount: 4,
+      invertedPixels: [255, 191, 127, 0],
+      minInverted: 0,
+      maxInverted: 255,
+    });
+  });
+
+  it('rejects non-boolean includeMinMax values', async () => {
+    await expect(handler({ pixels: [0, 255], includeMinMax: 'yes' })).rejects.toThrow(
+      ImageValidationError,
+    );
+  });
 });
